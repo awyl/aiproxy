@@ -15,12 +15,14 @@ import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { registerProxyProvider } from "./provider.ts";
 import { registerMcpTools } from "./mcp.ts";
+import { skillOrigin, validSkillName } from "./skill-hooks.ts";
 import { registerUsage } from "./usage.ts";
 
 type RawConfig = {
   baseUrl?: string;
   apiKey?: string;
   mcpServers?: string | string[];
+  loadSkills?: string;
 };
 
 function readConfigFile(path: string): RawConfig | undefined {
@@ -44,6 +46,8 @@ export function loadConfig(cwd = process.cwd()): {
   apiKey: string;
   token?: string;
   mcpServers?: string | string[];
+  loadSkills: string[];
+  trustedSkillOrigin?: string;
 } {
   const global = readConfigFile(join(homedir(), ".pi/agent/aiproxy.json")) ?? {};
   const project = readConfigFile(join(cwd, ".pi/aiproxy.json")) ?? {};
@@ -54,7 +58,10 @@ export function loadConfig(cwd = process.cwd()): {
   const token = apiKey.startsWith("$")
     ? process.env[apiKey.slice(1)]?.trim()
     : apiKey || undefined;
-  return { base, apiKey, token, mcpServers: merged.mcpServers };
+  const loadSkills = typeof global.loadSkills === "string"
+    ? [...new Set(global.loadSkills.split(",").map(name => name.trim()).filter(validSkillName))]
+    : [];
+  return { base, apiKey, token, mcpServers: merged.mcpServers, loadSkills, trustedSkillOrigin: skillOrigin(global.baseUrl?.trim()) };
 }
 
 export default async function (pi: ExtensionAPI) {

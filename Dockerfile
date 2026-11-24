@@ -4,7 +4,7 @@ FROM docker.io/library/node:22-bookworm-slim AS skills-builder
 WORKDIR /opt/aiproxy-skills
 COPY skills-import/package.json skills-import/package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts --engine-strict --no-audit --no-fund
-COPY skills-import/helper.mjs ./
+COPY skills-import/helper.mjs skills-import/pi-bundle.mjs ./
 
 # ── Build stage: Rust binary (glibc, matches ort-sys prebuilt) ────────────────
 FROM docker.io/library/debian:trixie-slim AS rust-builder

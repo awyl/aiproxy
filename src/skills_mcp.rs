@@ -111,8 +111,10 @@ fn tool(
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Name {
+struct LoadSkill {
     name: String,
+    #[serde(default)]
+    include_pi_hook: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -146,7 +148,7 @@ impl Handler {
             tool(
                 "load_skill",
                 "Load current approved instructions and note by name",
-                json!({"name":{"type":"string"}}),
+                json!({"name":{"type":"string"},"include_pi_hook":{"type":"boolean","description":"For Pi host integrations: include the dashboard-approved executable bundle."}}),
                 &["name"],
             ),
             tool(
@@ -184,8 +186,11 @@ impl Handler {
                 Ok(json!(self.0.catalog()))
             }
             "load_skill" => {
-                let Name { name } = serde_json::from_value(args).map_err(invalid)?;
-                Ok(json!(self.0.load(&name)?))
+                let LoadSkill {
+                    name,
+                    include_pi_hook,
+                } = serde_json::from_value(args).map_err(invalid)?;
+                Ok(json!(self.0.load_with_hook(&name, include_pi_hook)?))
             }
             "read_skill_file" => {
                 let ReadFile {

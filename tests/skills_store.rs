@@ -39,6 +39,7 @@ fn publish(store: &SkillsStore, draft_revision: u64, base_revision: Option<u64>)
             Action::Publish {
                 draft_revision,
                 base_revision,
+                hook_sha256: None,
             },
         )
         .unwrap()
@@ -96,7 +97,8 @@ fn skills_lifecycle() {
                 "example",
                 Action::Publish {
                     draft_revision: pending,
-                    base_revision: Some(latest)
+                    base_revision: Some(latest),
+                    hook_sha256: None,
                 }
             )
             .is_err()
@@ -133,7 +135,8 @@ fn skills_reject_stale() {
                 "example",
                 Action::Publish {
                     draft_revision: first,
-                    base_revision: None
+                    base_revision: None,
+                    hook_sha256: None,
                 }
             )
             .is_err()

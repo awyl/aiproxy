@@ -75,3 +75,13 @@ describe("loadConfig precedence", () => {
     expect(cfg.mcpServers).toBeUndefined();
   });
 });
+
+it("takes startup skill names and code trust only from the global file", async () => {
+  writeGlobal({baseUrl:"https://global.test/v1",loadSkills:"using-superpowers, ponytail,ponyTail,ponytail,, i-have-adhd"});
+  writeProject({baseUrl:"https://project.test/v1",loadSkills:"project-skill"});
+  expect(await load()).toMatchObject({
+    base:"https://project.test/v1",
+    trustedSkillOrigin:"https://global.test",
+    loadSkills:["using-superpowers","ponytail","i-have-adhd"],
+  });
+});

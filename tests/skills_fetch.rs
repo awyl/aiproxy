@@ -96,3 +96,19 @@ async fn skills_fetch_bad_paths() {
         assert!(!dir.path().join("escape").exists());
     }
 }
+
+#[tokio::test]
+async fn skills_fetch_preserves_the_nested_skill_entrypoint_for_pi_imports() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("bundle");
+    let markdown = "skills/example/SKILL.md";
+    let body = json!({"revision":7,"skill_path":markdown,"files":{markdown:file(b"instructions",false),"pi/index.js":file(b"export default () => {}",false)}}).to_string();
+    let result = fetch(body, &out).await;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(std::fs::read(out.join(markdown)).unwrap(), b"instructions");
+    assert!(!out.join("SKILL.md").exists());
+}

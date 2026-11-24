@@ -461,11 +461,15 @@ GitHub repository URL such as `https://github.com/erkamyaman/rust-anything`.
 Select **Find skills**, choose a skill (folder paths distinguish repeated names),
 and add a **Note to agents** if needed. Import stages the selected folder at the
 exact commit found by discovery. Review the draft, then publish and enable it.
-Skills that need agent hooks must be installed locally instead: sharing does not
-register hooks, MCP servers or local tools.
+If the repository declares a Pi extension for the selected skill, the draft
+includes the entry and its dependencies from that same commit. Review the
+code and use **Approve code & publish**. Only that exact revision is approved.
+Other agents' hooks, MCP servers, and local tools are not installed.
 
-Repository discovery/import/update uses the official `skills@1.9.0` library,
-not `npx` or terminal-output parsing. The Docker image includes Node and git.
+Skill discovery and ordinary folder import use the official `skills@1.9.0`
+library. Pi imports additionally read the declared entry and statically resolve
+its dependencies from the pinned Git checkout; no repository code or install
+scripts run during import. The Docker image includes Node and git.
 For a standalone deployment, install Node **22.20+** and git, copy `skills-import/`
 beside the source checkout or to `<binary-prefix>/share/aiproxy/skills-import/`,
 then run `npm ci --omit=dev --ignore-scripts` in that folder. For example, a binary
@@ -478,9 +482,9 @@ temporary disk space for the repositories you import. The picker shows skills wh
 names meet the registry rules: lowercase letters/digits separated by hyphens, up to
 64 characters. Other names are not offered.
 
-**Check for update** stages changes from the default branch (or a previously saved
-tracked ref) for review; it never
-replaces an open draft. **Disable** blocks new reads and downloads. **Remove**
+**Check for update** stages file changes (including hook-only changes) from
+the default branch or a previously saved tracked ref. It never replaces an
+open draft or approves new code. **Disable** blocks new reads and downloads. **Remove**
 permanently deletes the registry entry, including its files and history. Neither
 deletes local copies or uninstalls any tools.
 
@@ -489,8 +493,17 @@ For the Pi aiproxy extension, add `skills` to `mcpServers` in
 The existing `/mcp` multiplexer exposes `skills__list_skills`,
 `skills__load_skill`, `skills__read_skill_file`, `skills__read_skill_draft`, and
 `skills__save_skill_draft`.
-No extension update or separate MCP connection is needed. Alternatively, connect
-a stock Streamable HTTP MCP client directly to `/mcp/skills`. Reads require no token.
+The Pi extension activates approved hooks during that same tool call. Set
+`"loadSkills": "using-superpowers,ponytail,i-have-adhd"` in the global
+`~/.pi/agent/aiproxy.json` to load enabled skills before the first prompt; this
+includes the `skills` backend automatically. Hook code can come only from the
+explicit global `baseUrl` (HTTPS or loopback HTTP) and runs with Pi's
+permissions. A project cannot grant trust or set the startup list. Hooks
+activate once per skill per session; begin a new session to use an updated
+hook or stop one already loaded. There is no separate MCP connection.
+
+A stock Streamable HTTP MCP client can read instructions from `/mcp/skills`
+without a token. It does not install Pi hooks.
 
 For creating **or editing** a skill, sign in to `/skills`, select **Generate draft
 token**, and give that temporary token to the agent. It makes one ordinary MCP

@@ -87,3 +87,33 @@ test('file count limit includes files in nested directories', async () => {
     await rm(dir,{recursive:true,force:true});
   }
 });
+
+test('stages a declared Pi entry and its relative imports from the captured tree without executing them', async () => {
+  const { piEntries, copyPiSkill } = await import('./helper.mjs');
+  const root = await mkdtemp(join(tmpdir(), 'aiproxy-pi-tree-'));
+  try {
+    const put = async (path, contents) => {
+      await mkdir(join(root, path, '..'), {recursive: true});
+      await writeFile(join(root, path), contents);
+    };
+    await put('package.json', JSON.stringify({type:'module',pi:{extensions:['./pi/start.ts'],skills:['./skills']}}));
+    await put('skills/example/SKILL.md','---\nname: example\ndescription: Example\n---\nInstructions');
+    await put('skills/example/reference.md','Reference');
+    await put('pi/start.ts',"import { run } from './helper'; throw new Error('DO NOT RUN'); export default run;");
+    await put('pi/helper.ts',"export const run = () => {};");
+    await put('pi/unrelated.ts',"export default 42;");
+    assert.deepEqual(await piEntries(root, 'skills/example'), ['pi/start.ts']);
+    assert.deepEqual(await piEntries(root, 'unrelated/skill'), []);
+    const bundle = await copyPiSkill(root, 'skills/example', 'example', 'pi/start.ts');
+    assert.deepEqual(bundle.hook, {entry:'pi/start.ts',skill_path:'skills/example/SKILL.md'});
+    assert.deepEqual(Object.keys(bundle.files).sort(), ['package.json','pi/helper.ts','pi/start.ts','skills/example/SKILL.md','skills/example/reference.md']);
+    await assert.rejects(copyPiSkill(root,'skills/example','example','pi/unrelated.ts'),/not declared/);
+    await put('pi/start.ts',"import '../escape/../../outside.js'; export default () => {};");
+    await assert.rejects(copyPiSkill(root,'skills/example','example','pi/start.ts'),/outside|unsafe/);
+    await put('pi/start.ts',"import 'unreviewed-dep'; export default () => {};");
+    await assert.rejects(copyPiSkill(root,'skills/example','example','pi/start.ts'),/external/);
+    await put('pi/start.ts',"import './link.js'; export default () => {};");
+    await symlink('/etc/passwd',join(root,'pi/link.js'));
+    await assert.rejects(copyPiSkill(root,'skills/example','example','pi/start.ts'),/regular|symlink/);
+  } finally { await rm(root,{recursive:true,force:true}); }
+});

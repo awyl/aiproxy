@@ -1,5 +1,6 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
@@ -52,6 +53,8 @@ pub struct Source {
     #[serde(default)]
     pub tracks_default: bool,
     pub commit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pi_entry: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Metadata {
@@ -68,6 +71,33 @@ pub struct Snapshot {
     pub note: Option<String>,
     pub metadata: Metadata,
     pub source: Option<Source>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pi_hook: Option<PiHook>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PiHook {
+    pub entry: String,
+    pub skill_path: String,
+    pub sha256: String,
+}
+
+impl Source {
+    pub(crate) fn skill_path(&self) -> String {
+        if self.pi_entry.is_some() && self.folder != "." {
+            format!("{}/SKILL.md", self.folder)
+        } else {
+            "SKILL.md".into()
+        }
+    }
+}
+
+impl Snapshot {
+    fn skill_path(&self) -> &str {
+        self.pi_hook
+            .as_ref()
+            .map_or("SKILL.md", |hook| &hook.skill_path)
+    }
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Skill {
@@ -97,6 +127,21 @@ pub struct LoadedSkill {
     pub content: String,
     pub note: Option<String>,
     pub companion_paths: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pi_hook: Option<PiHookBundle>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PiHookBundle {
+    #[serde(flatten)]
+    hook: PiHook,
+    files: Vec<PiHookFile>,
+}
+
+#[derive(Debug, Serialize)]
+struct PiHookFile {
+    path: String,
+    data: String,
 }
 #[derive(Debug, Serialize)]
 pub(crate) struct LoadedDraft {
@@ -108,6 +153,8 @@ pub(crate) struct LoadedDraft {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Bundle {
     pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_path: Option<String>,
     #[serde(deserialize_with = "unique_files")]
     pub files: Files,
 }
@@ -123,6 +170,7 @@ pub enum Action {
     Publish {
         draft_revision: u64,
         base_revision: Option<u64>,
+        hook_sha256: Option<String>,
     },
     Reject {
         draft_revision: u64,
@@ -209,19 +257,42 @@ impl SkillsStore {
             .collect()
     }
     pub fn load(&self, name: &str) -> Result<LoadedSkill, SkillsError> {
+        self.load_with_hook(name, false)
+    }
+
+    pub(crate) fn load_with_hook(
+        &self,
+        name: &str,
+        include: bool,
+    ) -> Result<LoadedSkill, SkillsError> {
         let state = self.state.lock().unwrap();
         let p = current(&state, name, None)?;
         Ok(LoadedSkill {
             name: name.into(),
             revision: p.id,
-            content: markdown(&p.files)?,
+            content: markdown(&p.files, p.skill_path())?,
             note: p.note.clone(),
             companion_paths: p
                 .files
                 .keys()
-                .filter(|s| *s != "SKILL.md")
+                .filter(|s| s.as_str() != p.skill_path())
                 .cloned()
                 .collect(),
+            pi_hook: p
+                .pi_hook
+                .as_ref()
+                .filter(|_| include)
+                .map(|hook| PiHookBundle {
+                    hook: hook.clone(),
+                    files: p
+                        .files
+                        .iter()
+                        .map(|(path, file)| PiHookFile {
+                            path: path.clone(),
+                            data: file.data.clone(),
+                        })
+                        .collect(),
+                }),
         })
     }
     pub(crate) fn read_draft(&self, name: &str) -> Result<LoadedDraft, SkillsError> {
@@ -236,7 +307,7 @@ impl SkillsStore {
             name: name.into(),
             draft_revision: draft.id,
             base_revision: draft.base_revision,
-            content: markdown(&draft.files)?,
+            content: markdown(&draft.files, draft.skill_path())?,
         })
     }
     pub fn read_file(
@@ -257,6 +328,7 @@ impl SkillsStore {
         let p = current(&state, name, Some(revision))?;
         Ok(Bundle {
             revision,
+            skill_path: p.pi_hook.as_ref().map(|hook| hook.skill_path.clone()),
             files: p.files.clone(),
         })
     }
@@ -287,6 +359,7 @@ impl SkillsStore {
                 Action::Publish {
                     draft_revision,
                     base_revision,
+                    hook_sha256,
                 } => {
                     let mut next = skill
                         .draft
@@ -298,6 +371,11 @@ impl SkillsStore {
                         })
                         .ok_or(SkillsError::Conflict)?
                         .clone();
+                    if next.pi_hook.as_ref().map(|hook| hook.sha256.as_str())
+                        != hook_sha256.as_deref()
+                    {
+                        return Err(SkillsError::Conflict);
+                    }
                     next.id = id;
                     skill.previous = skill.published.replace(next);
                     skill.draft = None;
@@ -446,16 +524,17 @@ fn stage_text(
     let skill = draft_target(state, name, base, draft)?;
     let existing = skill.draft.as_ref().or(skill.published.as_ref());
     let mut files = existing.map(|p| p.files.clone()).unwrap_or_default();
+    let skill_path = existing.map_or("SKILL.md", Snapshot::skill_path);
     if files
-        .get("SKILL.md")
+        .get(skill_path)
         .map(|f| f.bytes())
         .transpose()?
         .as_deref()
         != Some(content.as_bytes())
     {
-        let executable = files.get("SKILL.md").is_some_and(|f| f.executable);
+        let executable = files.get(skill_path).is_some_and(|f| f.executable);
         files.insert(
-            "SKILL.md".into(),
+            skill_path.into(),
             SkillFile::new(content.as_bytes(), executable, None),
         );
     }
@@ -472,7 +551,7 @@ fn snapshot(
     note: Option<String>,
     source: Option<Source>,
 ) -> Result<Snapshot, SkillsError> {
-    let metadata = validate_snapshot(name, &files, note.as_deref())?;
+    let (metadata, pi_hook) = validate_snapshot(name, &files, note.as_deref(), source.as_ref())?;
     Ok(Snapshot {
         id,
         base_revision,
@@ -480,22 +559,55 @@ fn snapshot(
         note,
         metadata,
         source,
+        pi_hook,
     })
 }
 fn validate_snapshot(
     name: &str,
     files: &Files,
     note: Option<&str>,
-) -> Result<Metadata, SkillsError> {
+    source: Option<&Source>,
+) -> Result<(Metadata, Option<PiHook>), SkillsError> {
     validate_files(files)?;
     if note.is_some_and(|s| s.len() > 8192) {
         return Err(invalid("note too large"));
     }
-    let metadata = parse_metadata(&markdown(files)?)?;
+    let skill_path = source.map_or_else(|| "SKILL.md".into(), Source::skill_path);
+    let metadata = parse_metadata(&markdown(files, &skill_path)?)?;
     if metadata.name != name {
         return Err(invalid("frontmatter name must match skill name"));
     }
-    Ok(metadata)
+    let pi_hook = if let Some(entry) = source.and_then(|s| s.pi_entry.as_ref()) {
+        if !files.contains_key(entry)
+            || !["js", "mjs", "cjs", "ts", "mts", "cts"].iter().any(|ext| {
+                entry
+                    .rsplit_once('.')
+                    .is_some_and(|(_, suffix)| suffix == *ext)
+            })
+        {
+            return Err(invalid("missing or unsupported Pi entry"));
+        }
+        let mut hash = Sha256::new();
+        for (path, file) in files {
+            if path.split('/').any(|part| {
+                part.eq_ignore_ascii_case(".git") || part.eq_ignore_ascii_case("node_modules")
+            }) {
+                return Err(invalid("unsafe Pi module path"));
+            }
+            hash.update(path.as_bytes());
+            hash.update([0]);
+            hash.update(file.data.as_bytes());
+            hash.update(b"\n");
+        }
+        Some(PiHook {
+            entry: entry.clone(),
+            skill_path,
+            sha256: format!("{:x}", hash.finalize()),
+        })
+    } else {
+        None
+    };
+    Ok((metadata, pi_hook))
 }
 fn validate_state(state: &AdminSnapshot) -> Result<(), SkillsError> {
     if state.version != 1 || state.next_id == 0 || state.skills.len() > MAX_SKILLS {
@@ -520,7 +632,9 @@ fn validate_state(state: &AdminSnapshot) -> Result<(), SkillsError> {
             {
                 return Err(invalid("invalid revision id"));
             }
-            if validate_snapshot(name, &p.files, p.note.as_deref())? != p.metadata {
+            let (metadata, pi_hook) =
+                validate_snapshot(name, &p.files, p.note.as_deref(), p.source.as_ref())?;
+            if metadata != p.metadata || pi_hook != p.pi_hook {
                 return Err(invalid("invalid skill metadata"));
             }
         }
@@ -535,10 +649,8 @@ pub(crate) fn valid_name(name: &str) -> bool {
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
         })
 }
-fn markdown(files: &Files) -> Result<String, SkillsError> {
-    let file = files
-        .get("SKILL.md")
-        .ok_or(invalid("SKILL.md is required"))?;
+fn markdown(files: &Files, path: &str) -> Result<String, SkillsError> {
+    let file = files.get(path).ok_or(invalid("SKILL.md is required"))?;
     String::from_utf8(file.bytes()?).map_err(|_| invalid("SKILL.md must be UTF-8"))
 }
 pub fn parse_metadata(content: &str) -> Result<Metadata, SkillsError> {

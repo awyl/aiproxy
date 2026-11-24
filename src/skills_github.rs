@@ -34,6 +34,8 @@ pub(crate) struct Choice {
     pub name: String,
     pub description: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pi_entries: Vec<String>,
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Discovery {
@@ -62,6 +64,9 @@ fn slug(s: &str) -> bool {
 fn folder(s: &str) -> bool {
     s == "." || (s.len() <= 512 && s.split('/').all(slug))
 }
+fn file_path(s: &str) -> bool {
+    s != "." && folder(s)
+}
 fn sha(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -86,6 +91,7 @@ fn repository(url: &str) -> Result<Source, ImportError> {
         tracked_ref: None,
         tracks_default: true,
         commit: String::new(),
+        pi_entry: None,
     })
 }
 
@@ -117,6 +123,8 @@ impl Github {
                 !valid_name(&s.name)
                     || !folder(&s.path)
                     || s.description.len() > 16384
+                    || s.pi_entries.len() > 16
+                    || s.pi_entries.iter().any(|path| !file_path(path))
                     || !seen.insert((&s.name, &s.path))
             })
         {
@@ -133,6 +141,7 @@ impl Github {
         commit: &str,
         path: &str,
         name: &str,
+        pi_entry: Option<String>,
     ) -> Result<Imported, ImportError> {
         let mut source = repository(url)?;
         if !sha(commit) || !folder(path) || !valid_name(name) {
@@ -142,6 +151,7 @@ impl Github {
         }
         source.folder = path.into();
         source.commit = commit.into();
+        source.pi_entry = pi_entry;
         self.copy(source, name, false).await
     }
 
@@ -166,6 +176,10 @@ impl Github {
             || !valid_name(name)
             || !sha(&source.commit)
             || source
+                .pi_entry
+                .as_deref()
+                .is_some_and(|path| !file_path(path))
+            || source
                 .tracked_ref
                 .as_ref()
                 .is_some_and(|r| r.len() > 256 || !r.split('/').all(slug))
@@ -177,7 +191,7 @@ impl Github {
                 "action":if update {"update"} else {"import"},
                 "url":format!("https://github.com/{}/{}",source.owner,source.repo),
                 "commit":source.commit, "ref":source.tracked_ref,
-                "path":source.folder, "name":name,
+                "path":source.folder, "name":name, "pi_entry":source.pi_entry,
             }))
             .await?;
         if copied.name != name
@@ -191,7 +205,7 @@ impl Github {
         validate_files(&copied.files)?;
         let markdown = copied
             .files
-            .get("SKILL.md")
+            .get(&source.skill_path())
             .ok_or(ImportError::Invalid("missing SKILL.md"))?
             .bytes()?;
         if parse_metadata(
@@ -363,12 +377,16 @@ if(mode==='invalid'){console.log('{}');process.exit(0);}
 if(mode==='flood'){await new Promise(done=>process.stdout.write('x'.repeat(5*1024*1024),done));process.exit(0);}
 const commit='a'.repeat(40);
 if(input.action==='discover'){
- console.log(JSON.stringify({commit,skills:[{name:'example',description:'Example',path:'skill'}]}));
+ console.log(JSON.stringify({commit,skills:[{name:'example',description:'Example',path:'skill',...(mode==='hook'?{pi_entries:['pi/hook.ts']}:{} )}]}));
 }else{
  const data=Buffer.from('---\nname: example\ndescription: Example\n---\nBODY-TEST\n').toString('base64');
  const files={'SKILL.md':{data,executable:false,blob:null}};
  if(mode==='old') files['whole-app.md']={data:Buffer.from('Companion').toString('base64'),executable:false,blob:null};
- console.log(JSON.stringify({name:'example',commit,files}));
+ if(input.pi_entry==='pi/hook.ts'){
+  const hook={entry:input.pi_entry,skill_path:'skill/SKILL.md'};
+  const code=Buffer.from('export default function(){ /* '+mode+' */ }').toString('base64');
+  console.log(JSON.stringify({name:'example',commit,files:{'skill/SKILL.md':files['SKILL.md'],'pi/hook.ts':{data:code,executable:false}},hook}));
+ } else console.log(JSON.stringify({name:'example',commit,files}));
 }
 "#).unwrap();
         let importer = Github {
@@ -394,6 +412,77 @@ if(input.action==='discover'){
             .await
             .unwrap();
         (status, serde_json::from_slice(&bytes).unwrap())
+    }
+    #[tokio::test]
+    async fn hook_import_requires_exact_code_approval_and_stages_hook_only_update() {
+        let (dir, github) = fixture();
+        std::fs::write(dir.path().join("mode"), "hook").unwrap();
+        let state_path = dir.path().join("skills.json");
+        let store = Arc::new(SkillsStore::open(state_path.clone()).unwrap());
+        let app = crate::dashboard_auth::DashboardAuth::new(Some("admin".into())).api(
+            crate::skills_api::router(
+                store.clone(),
+                crate::skills_mcp::DraftTokens::default(),
+                github,
+            ),
+        );
+        let url = "https://github.com/test/repo";
+        let (status, found) = request(&app, "/api/skills/discover", json!({"url":url})).await;
+        assert_eq!(status, 200);
+        assert_eq!(found["skills"][0]["pi_entries"], json!(["pi/hook.ts"]));
+        let (status, imported) = request(&app, "/api/skills/import", json!({"url":url,"commit":COMMIT,"path":"skill","name":"example","pi_entry":"pi/hook.ts"})).await;
+        assert_eq!(status, 200, "{imported}");
+        let draft = &imported["skills"]["example"]["draft"];
+        let id = draft["id"].as_u64().unwrap();
+        let digest = draft["pi_hook"]["sha256"].as_str().unwrap();
+        assert_eq!(digest.len(), 64);
+        assert_eq!(draft["pi_hook"]["skill_path"], "skill/SKILL.md");
+        let actions = "/api/skills/example/actions";
+        for payload in [
+            json!({"action":"publish","draft_revision":id}),
+            json!({"action":"publish","draft_revision":id,"hook_sha256":"wrong"}),
+        ] {
+            assert_eq!(request(&app, actions, payload).await.0, 409);
+        }
+        let (status, published) = request(
+            &app,
+            actions,
+            json!({"action":"publish","draft_revision":id,"hook_sha256":digest}),
+        )
+        .await;
+        assert_eq!(status, 200, "{published}");
+        let revision = published["skills"]["example"]["published"]["id"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(
+            request(
+                &app,
+                actions,
+                json!({"action":"set_enabled","revision":revision,"enabled":true})
+            )
+            .await
+            .0,
+            200
+        );
+        let reopened = SkillsStore::open(state_path).unwrap();
+        assert!(
+            reopened
+                .load("example")
+                .unwrap()
+                .content
+                .contains("BODY-TEST")
+        );
+        std::fs::write(dir.path().join("mode"), "changed-hook").unwrap();
+        let (status, updated) = request(
+            &app,
+            "/api/skills/example/check-update",
+            json!({"revision":revision}),
+        )
+        .await;
+        assert_eq!(status, 200, "{updated}");
+        let skill = &updated["skills"]["example"];
+        assert_eq!(skill["published"]["pi_hook"]["sha256"], digest);
+        assert_ne!(skill["draft"]["pi_hook"]["sha256"], digest);
     }
     async fn started(dir: &std::path::Path) {
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -461,6 +550,7 @@ if(input.action==='discover'){
                 Action::Publish {
                     draft_revision: draft,
                     base_revision: None,
+                    hook_sha256: None,
                 },
             )
             .unwrap();
@@ -537,6 +627,7 @@ if(input.action==='discover'){
             tracked_ref: Some("feature/port".into()),
             tracks_default: false,
             commit: COMMIT.into(),
+            pi_entry: None,
         };
         let fetched = github.fetch(source.clone(), "example").await.unwrap();
         assert_eq!(fetched.source, source);
@@ -551,7 +642,8 @@ if(input.action==='discover'){
                     "https://github.com/test/repo",
                     &"b".repeat(40),
                     "skill",
-                    "example"
+                    "example",
+                    None
                 )
                 .await
                 .is_err()
