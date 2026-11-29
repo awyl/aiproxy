@@ -24,18 +24,19 @@ export function parseProxyModels(value: unknown): ProxyModel[] {
   });
 }
 
-function fingerprint(models: ProxyModel[]): string {
-  return JSON.stringify(models.map(m => [m.id, m.target, m.surface, m.display_name])
-    .sort((a,b) => a[0]!.localeCompare(b[0]!)));
-}
-
 export function registerModelRefresh(
   pi: ExtensionAPI,
   initial: ProxyModel[],
   fetchModels: (signal: AbortSignal) => Promise<ProxyModel[]>,
   apply: (models: ProxyModel[]) => void,
+  metadata?: { ready?: Promise<void>; modelMetadata: (model: ProxyModel) => unknown },
 ): void {
+  const fingerprint = (models: ProxyModel[]) => JSON.stringify(
+    [...models].sort((a, b) => a.id.localeCompare(b.id))
+      .map(m => [m.id, m.target, m.surface, m.display_name, metadata?.modelMetadata(m)]),
+  );
   let current = fingerprint(initial);
+  let models = initial;
   let pending: ProxyModel[] | undefined;
   let timer: ReturnType<typeof setInterval> | undefined;
   let request: AbortController | undefined;
@@ -58,10 +59,10 @@ export function registerModelRefresh(
 
   function publish(ctx: ExtensionContext): void {
     if (!active || !pending || !ctx.isIdle()) return;
-    const models = pending;
-    const next = fingerprint(models);
+    const next = fingerprint(pending);
     if (next !== current) {
-      apply(models);
+      apply(pending);
+      models = pending;
       current = next;
       const selected = ctx.model;
       const missing = selected?.provider === "aiproxy" && !models.some(m => m.id === selected.id)
@@ -81,9 +82,9 @@ export function registerModelRefresh(
     request = controller;
     const deadline = setTimeout(() => controller.abort(), 10_000);
     try {
-      const models = await fetchModels(controller.signal);
+      const next = await fetchModels(controller.signal);
       if (!active || generation !== epoch || controller.signal.aborted) return;
-      pending = models;
+      pending = next;
       publish(ctx);
       failed = false;
     } catch (error) {
@@ -107,6 +108,12 @@ export function registerModelRefresh(
   pi.on("session_start", (_event, ctx) => {
     stop();
     active = true;
+    const epoch = generation;
+    void metadata?.ready?.then(() => {
+      if (!active || generation !== epoch) return;
+      pending ??= models;
+      publish(ctx);
+    }).catch(error => reportFailure(ctx, error));
     timer = setInterval(() => { void poll(ctx); }, 60_000);
     timer.unref?.();
   });

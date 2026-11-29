@@ -54,3 +54,51 @@ it("registers with fresh disk metadata while refreshing that cache in the backgr
   await vi.waitFor(() => expect(writeFileSync).toHaveBeenCalledWith(
     expect.stringContaining("aiproxy-models.json"), expect.stringContaining("99000")));
 });
+
+it("publishes refreshed Codex capabilities when the model list stays unchanged and Pi becomes idle", async () => {
+  const id = "openai-codex/gpt-6-sol";
+  const catalog = rows([{ id: "gpt-6-sol", contextWindow: 272_000, maxTokens: 128_000,
+    reasoning: true, thinkingLevelMap: { xhigh: "xhigh", max: "max" } }]);
+  vi.mocked(existsSync).mockImplementation((path) => String(path).endsWith("/aiproxy-models.json"));
+  vi.mocked(statSync).mockReturnValue({ mtimeMs: Date.now() } as never);
+  vi.mocked(readFileSync).mockReturnValue(JSON.stringify({ "opencode-go/demo": { contextWindow: 42_000 } }));
+  const { promise, resolve } = Promise.withResolvers<typeof catalog>();
+  const fetcher = vi.fn(async (url: string) => {
+    if (url === config.base + "/models") {
+      return rows({ data: [{ id, surface: "responses" }, { id: "opencode-go/demo", surface: "chat" }] });
+    }
+    return url.endsWith("/openai-codex") ? promise : { ok: false };
+  });
+  vi.stubGlobal("fetch", fetcher);
+  const pi = { registerProvider: vi.fn(), on: vi.fn() };
+  const handler = (name: string) => pi.on.mock.calls.find(([event]) => event === name)![1];
+  const ctx = { isIdle: vi.fn().mockReturnValue(false) };
+  await registerProxyProvider(pi as never, config);
+  handler("session_start")({}, ctx);
+  try {
+    expect(pi.registerProvider.mock.calls[0][1].models[0]).toMatchObject({
+      id, contextWindow: 128_000, reasoning: false,
+    });
+
+    resolve(catalog);
+    await vi.waitFor(() => expect(writeFileSync).toHaveBeenCalledWith(
+      expect.stringContaining("aiproxy-models.json"), expect.stringContaining("272000"),
+    ));
+    expect(pi.registerProvider).toHaveBeenCalledTimes(1);
+
+    ctx.isIdle.mockReturnValue(true);
+    handler("agent_settled")({}, ctx);
+    expect(pi.registerProvider).toHaveBeenCalledTimes(2);
+    expect(pi.registerProvider.mock.calls[1][1].models[0]).toMatchObject({
+      id, api: "openai-responses", contextWindow: 272_000, maxTokens: 128_000,
+      reasoning: true, thinkingLevelMap: { xhigh: "xhigh", max: "max" },
+    });
+    expect(pi.registerProvider.mock.calls[1][1].models[1]).toMatchObject({
+      id: "opencode-go/demo", contextWindow: 42_000,
+    });
+    expect(fetcher.mock.calls.filter(([url]) => url === config.base + "/models")).toHaveLength(1);
+  } finally {
+    resolve(catalog);
+    handler("session_shutdown")();
+  }
+});

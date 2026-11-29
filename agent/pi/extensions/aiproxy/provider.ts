@@ -98,6 +98,8 @@ const UPSTREAM_KINDS = [
   "openai-codex",
 ];
 
+type Catalog = Map<string, Record<string, unknown>>;
+
 /** Fetch model metadata from pi.dev catalog API for one upstream kind. */
 async function fetchPiDevCatalog(
   kind: string,
@@ -164,14 +166,15 @@ function writeCache(catalog: Map<string, Record<string, unknown>>): void {
 export async function loadCatalog(
   kinds: string[] = UPSTREAM_KINDS,
   fetchImpl?: typeof fetch,
-): Promise<Map<string, Record<string, unknown>> > {
+  onRefresh?: (refresh: Promise<Catalog>) => void,
+): Promise<Catalog> {
   // When a custom fetchImpl is provided (tests), skip cache entirely
   if (!fetchImpl) {
     const cached = readCache();
     if (cached && cached.size > 0) {
       console.log(`[aiproxy] loaded ${cached.size} model(s) from cache`);
-      // Background: re-fetch and update cache (non-blocking)
-      refreshCatalog(kinds, fetch).catch(() => {});
+      const refresh = refreshCatalog(kinds, fetch, cached).catch(() => cached);
+      onRefresh?.(refresh);
       return cached;
     }
   }
@@ -184,12 +187,11 @@ export async function loadCatalog(
 async function refreshCatalog(
   kinds: string[],
   fetchImpl: typeof fetch,
-): Promise<Map<string, Record<string, unknown>> > {
-  const catalog = new Map<string, Record<string, unknown>>();
-
-  // Also read models-store.json as fallback for any models pi did refresh
-  const storeCatalog = readModelsStore();
-  for (const [k, v] of storeCatalog) catalog.set(k, v);
+  cached?: Catalog,
+): Promise<Catalog> {
+  // Preserve last-known metadata if a provider's refresh fails.
+  const catalog = readModelsStore();
+  for (const [k, v] of cached ?? []) catalog.set(k, v);
 
   // Fetch from pi.dev for each upstream kind (parallel)
   const results = await Promise.allSettled(
@@ -303,8 +305,9 @@ export async function registerProxyProvider(
   }
 
   // Discover models once before startup selection, then refresh while running.
+  let refresh: Promise<Catalog> | undefined;
   const [catalogRaw, models] = await Promise.all([
-    opts.catalog ?? loadCatalog(UPSTREAM_KINDS, opts.fetchImpl),
+    opts.catalog ?? loadCatalog(UPSTREAM_KINDS, opts.fetchImpl, pending => { refresh = pending; }),
     fetchModels(AbortSignal.timeout(10_000)).catch((err: unknown) => {
       console.warn(
         `[aiproxy] could not fetch ${base}/models: ${err instanceof Error ? err.message : String(err)}\n` +
@@ -313,13 +316,19 @@ export async function registerProxyProvider(
       return [];
     }),
   ]);
-  const catalog = catalogRaw instanceof Map ? catalogRaw : new Map();
+  let catalog = catalogRaw instanceof Map ? catalogRaw : new Map();
+  const metadataReady = refresh?.then(fresh => { catalog = fresh; });
   if (catalog.size > 0) {
     console.log(`[aiproxy] loaded ${catalog.size} model(s) from pi model store`);
   }
 
   let targets = new Map(models.map(m => [m.id, m.target ?? m.id]));
   const targetOf = (id: string) => targets.get(id) ?? id;
+
+  function modelMetadata(m: ProxyModel) {
+    const [provider, ...modelId] = (m.target ?? m.id).split("/");
+    return catalog.get(`${stripSubSuffix(provider)}/${modelId.join("/")}`);
+  }
 
   function applyModels(nextModels: ProxyModel[]): void {
     pi.registerProvider("aiproxy", {
@@ -337,37 +346,17 @@ export async function registerProxyProvider(
         return baseStream;
       },
       models: nextModels.map((m) => {
-        // Strip subscription suffix (e.g. "opencode-go=alice" → "opencode-go")
-        // then look up in catalog by provider/modelId
-        const target = m.target ?? m.id;
-        const provider = stripSubSuffix(target.split('/')[0] ?? '');
-        const modelId = target.split('/').slice(1).join('/');
-        const meta = catalog.get(`${provider}/${modelId}`);
-        if (meta) {
-          const model = fromCatalog(m.id, meta, m.surface, base);
-          if (m.target) model.name = m.display_name ?? m.id;
-          return model;
-        }
-        const api = SURFACE_API[m.surface ?? ""] ?? "openai-completions";
-        const msgBase = wireBaseUrl(api, base);
-        return {
-          id: m.id,
-          name: m.display_name ?? m.id,
-          api,
-          ...(msgBase ? { baseUrl: msgBase } : {}),
-          reasoning: false,
-          input: ["text"],
-          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-          contextWindow: 128_000,
-          maxTokens: 16_384,
-        };
+        const meta = modelMetadata(m);
+        const model = fromCatalog(m.id, meta ?? {}, m.surface, base);
+        if (m.target || !meta) model.name = m.display_name ?? m.id;
+        return model;
       }),
     });
     targets = new Map(nextModels.map(m => [m.id, m.target ?? m.id]));
   }
 
   applyModels(models);
-  registerModelRefresh(pi, models, fetchModels, applyModels);
+  registerModelRefresh(pi, models, fetchModels, applyModels, { ready: metadataReady, modelMetadata });
 
   // Fire pi's attribution for aiproxy models — see attributionHeaders above.
   // The hook runs inside pi's transformHeaders for EVERY provider request;
