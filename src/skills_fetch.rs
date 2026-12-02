@@ -52,7 +52,11 @@ pub async fn fetch(
         .await
         .ok_or("incomplete or oversized bundle")?;
     let bundle: Bundle = serde_json::from_slice(&bytes)?;
-    if bundle.revision != revision || !bundle.files.contains_key("SKILL.md") {
+    let skill_path = bundle.skill_path.as_deref().unwrap_or("SKILL.md");
+    if bundle.revision != revision
+        || skill_path.rsplit('/').next() != Some("SKILL.md")
+        || !bundle.files.contains_key(skill_path)
+    {
         return Err("wrong revision or missing SKILL.md".into());
     }
     validate_files(&bundle.files)?;

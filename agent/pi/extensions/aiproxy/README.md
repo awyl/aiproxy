@@ -43,7 +43,10 @@ its connection settings from its **own per-machine config file**
   living in env.
 - `mcpServers` (optional) → comma-separated MCP multiplexer selection
   (`X-MCP-Servers` header value; per-server tokens in `name:token` form pass
-  through). Omit to stay model-provider only.
+  through). Omit to stay model-provider only unless `loadSkills` is set.
+- `loadSkills` (optional, global only) → comma-separated skill names to load
+  during session startup, e.g. `"using-superpowers,ponytail,i-have-adhd"`.
+  Includes the `skills` backend automatically.
 
 ### Precedence
 
@@ -86,9 +89,17 @@ multiplexer and registers its tools as **native pi tools** (`searxng__search`,
 pi-mcp-extension; if you also configure the multiplexer there you'll see the
 tools twice (both work; pick one home).
 
-The MCP SDK (`@modelcontextprotocol/sdk`) is a runtime dependency — installed
-automatically by `pi install` (git package), but for loose-copy installs run
-`npm i @modelcontextprotocol/sdk` next to the extension files.
+The MCP SDK and Jiti are runtime dependencies, installed automatically by
+`pi install` for this package. For a loose-copy install, copy the package files
+and run `npm ci --omit=dev` next to the extension.
+
+**Shared Pi hooks:** Use `skills__load_skill({name})` for on-demand activation
+or `loadSkills` for session startup. Only code approved in **aiproxy → Skills**
+from the explicit global `baseUrl` (HTTPS or loopback HTTP) runs. This grants
+that proxy code execution with Pi's permissions. Project URL overrides do not
+grant trust; startup loading is skipped if the override points to a different
+origin. A given revision initializes once per session, even if startup and a
+tool call both load it. Start a new Pi session to use an updated hook.
 
 Thinking levels come from the same catalog metadata (`thinkingLevelMap`), so
 whatever pi knows about a model applies through the proxy. There is no local

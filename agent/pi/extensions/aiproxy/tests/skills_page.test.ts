@@ -12,6 +12,7 @@ it('shows changed and removed files as text, keeps stale reviews, and confirms r
  const settle=()=>new Promise(r=>setTimeout(r,0));
  await settle();
  expect(document.querySelector('input[type=password]')).toBeNull();
+ expect(document.body.textContent).toContain('Skill hooks run only in Pi. Other MCP clients can still load the instructions.');
  click('[data-action=review]'); await settle();
  expect(document.body.textContent).toContain('Removed gone.md');
  expect(document.body.textContent).toContain('<img src=x>'); expect(document.querySelector('img')).toBeNull();
@@ -162,5 +163,40 @@ it('builds each draft comparison only on first open', async () => {
   panel.open=false; await settle();
   panel.open=true; await settle();
   expect(panel.querySelectorAll('pre')).toHaveLength(count);
+ } finally {dom.window.close();}
+});
+
+it('imports the discovered Pi entry and requires exact code approval', async () => {
+ const page=readFileSync(new URL('../../../../../src/skills_page.html',import.meta.url),'utf8');
+ const digest='b'.repeat(64), commit='a'.repeat(40);
+ const calls:{url:string,body:any}[]=[];
+ const snapshot={skills:{example:{enabled:false,draft:{id:2,base_revision:null,pi_hook:{entry:'pi/start.ts',skill_path:'skills/example/SKILL.md',sha256:digest},files:{'skills/example/SKILL.md':{data:btoa('skill text')},'pi/start.ts':{data:btoa('export default () => {}')}}}}}};
+ const dom=new JSDOM(page,{url:'https://proxy.test/skills',runScripts:'dangerously',beforeParse(w){
+  w.TextDecoder=TextDecoder;
+  w.fetch=(async(url:string,init?:RequestInit)=>{
+   if(init?.method==='POST') calls.push({url,body:JSON.parse(init.body as string)});
+   if(url.endsWith('/discover')) return Response.json({commit,skills:[{name:'example',description:'Example',path:'skills/example',pi_entries:['pi/start.ts']}]});
+   return Response.json(url.endsWith('/import')?snapshot:{skills:{}});
+  }) as typeof w.fetch;
+ }});
+ try {
+  const d=dom.window.document, settle=()=>new Promise(r=>setTimeout(r,0));
+  await settle();
+  (d.getElementById('folder') as HTMLInputElement).value='https://github.com/test/repo';
+  (d.getElementById('find-skills') as HTMLButtonElement).click(); await settle();
+  const choice=d.getElementById('skill-choice') as HTMLSelectElement;
+  choice.value='0'; choice.dispatchEvent(new dom.window.Event('change'));
+  expect(d.getElementById('pi-entry')?.textContent).toContain('pi/start.ts');
+  d.getElementById('import')!.dispatchEvent(new dom.window.Event('submit',{cancelable:true}));
+  await settle();
+  expect(calls.at(-1)?.body.pi_entry).toBe('pi/start.ts');
+  expect(d.querySelector('.skill-heading')?.textContent).toContain('Pi hooks · pending approval');
+  const publish=d.querySelector('[data-action=publish]') as HTMLButtonElement;
+  expect(publish.title).toBe('Approve code & publish');
+  publish.click(); expect(calls).toHaveLength(2);
+  (d.querySelector('[data-action=review]') as HTMLButtonElement).click(); await settle();
+  expect(d.querySelector('.skill-review')?.textContent).toContain(digest);
+  publish.click(); await settle();
+  expect(calls.at(-1)?.body).toEqual({action:'publish',base_revision:null,draft_revision:2,hook_sha256:digest});
  } finally {dom.window.close();}
 });

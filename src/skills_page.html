@@ -43,7 +43,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}code{overflow-wrap:anywhere}
 @media(max-width:540px){.skill-heading{flex-wrap:wrap}.skill-actions{width:100%;margin-left:0}.skill-description{white-space:normal}}
 </style></head><body>
 <header class="page-heading"><h1>Skills</h1></header>
-<p class="muted">Shared instructions, available to agents when they need them.</p>
+<p class="muted">Skill hooks run only in Pi. Other MCP clients can still load the instructions.</p>
 <p id="status" role="status" aria-live="polite"></p>
 <section id="workspace" hidden>
 <div id="skills"></div>
@@ -56,9 +56,10 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}code{overflow-wrap:anywhere}
 <details class="form-panel" id="import-panel"><summary>Import skill</summary>
 <form id="import"><label for="folder">Repository URL</label><input id="folder" type="url" required placeholder="https://github.com/owner/repo">
 <div class="form-actions"><button type="button" id="find-skills">Find skills</button></div>
-<p class="setup-reminder" id="hooks-reminder"><strong>Needs agent hooks? Install it locally instead.</strong> Shared skills do not register hooks, MCP servers or local tools. Install hook-dependent skills on each machine running your agent.</p>
+  <p class="setup-reminder" id="hooks-reminder">Declared Pi extensions can be imported for code review. Other agent hooks, MCP servers and tools still need to be installed locally.</p>
 <div id="import-selection" hidden><label for="skill-choice">Skill</label><select id="skill-choice" required></select>
 <p class="skill-description" id="skill-description"></p>
+<div id="pi-entry-row" hidden><label for="pi-entry">Pi extension</label><select id="pi-entry"></select></div>
 <label for="import-note">Note to agents</label><textarea id="import-note" rows="3" placeholder="Local setup or extra guidance (optional)"></textarea>
 <div class="form-actions"><button class="primary">Import as draft</button></div></div></form></details>
 <details class="agent-access"><summary>Agent draft access</summary><p>Generate a temporary token when an agent asks to create or edit a skill draft. Give it to the agent to pass as draft_token in save_skill_draft. It cannot publish skills. A new token replaces the old one.</p><button id="generate-draft-token">Generate draft token</button><button id="revoke-draft-token">Revoke draft token</button><p id="draft-grant" hidden><code id="draft-secret"></code> · <span id="draft-expiry"></span></p></details>
@@ -128,11 +129,16 @@ el('find-skills').onclick=()=>{
   const picker=el('skill-choice'); picker.replaceChildren();
   const placeholder=create('option','Choose a skill'); placeholder.value=''; picker.append(placeholder);
   result.skills.forEach((skill,index)=>{const option=create('option',skill.name+' — '+skill.path); option.value=String(index); picker.append(option);});
-  el('skill-description').textContent=''; el('import-selection').hidden=false;
+  picker.onchange(); el('import-selection').hidden=false;
  });
 };
 el('skill-choice').onchange=()=>{
- el('skill-description').textContent=discovery?.skills[el('skill-choice').value]?.description ?? '';
+ const selected=discovery?.skills[el('skill-choice').value];
+ el('skill-description').textContent=selected?.description ?? '';
+ const entries=selected?.pi_entries ?? [], picker=el('pi-entry');
+ picker.replaceChildren(); el('pi-entry-row').hidden=!entries.length;
+ if(entries.length>1){const option=create('option','Choose a Pi extension');option.value='';picker.append(option);}
+ for(const entry of entries){const option=create('option',entry);option.value=entry;picker.append(option);}
 };
 el('import').onsubmit=event=>{
  event.preventDefault();
@@ -140,19 +146,22 @@ el('import').onsubmit=event=>{
  if (!selected || discovery.url!==el('folder').value.trim()) {
   el('status').textContent='Click Find skills and choose a skill first.'; return;
  }
- request('/api/skills/import',{url:discovery.url,commit:discovery.commit,path:selected.path,name:selected.name,note:el('import-note').value || null},'Import staged for review.',()=>{
+  const pi_entry=el('pi-entry').value;
+  if(selected.pi_entries?.length && !pi_entry){el('status').textContent='Choose a Pi extension first.';return;}
+ request('/api/skills/import',{url:discovery.url,commit:discovery.commit,path:selected.path,name:selected.name,note:el('import-note').value || null,...(pi_entry ? {pi_entry} : {})},'Import staged for review.',()=>{
   el('import').reset(); clearDiscovery(); el('import-panel').open=false;
  });
 };
 function review(panel, current, draft) {
   const files = current?.files ?? {};
   const line = (label, value) => panel.append(create('strong',label),create('pre',value ?? '(none)'));
+  if (draft.pi_hook) line('Executable Pi extension — '+draft.pi_hook.entry,draft.pi_hook.sha256);
   if (draft.source) panel.append(create('p',draft.source.owner+'/'+draft.source.repo+'/'+draft.source.folder+' @ '+draft.source.commit));
   if (draft.note !== (current?.note ?? null)) {line('Previous Note to agents',current?.note);line('Draft Note to agents',draft.note);}
   for (const path of new Set([...Object.keys(files), ...Object.keys(draft.files)])) {
     const before=files[path], after=draft.files[path];
     if (before && after && before.data===after.data && before.executable===after.executable) continue;
-    const entry=create('details',''); entry.open=path==='SKILL.md';
+    const entry=create('details',''); entry.open=path===(draft.pi_hook?.skill_path ?? 'SKILL.md');
     entry.append(create('summary',(before ? (after ? 'Changed ' : 'Removed ') : 'Added ')+path));
     for (const [label,file] of [['Published',before],['Draft',after]]) if (file) {
       const size = file.data.length * 3 / 4 - (file.data.endsWith('==') ? 2 : file.data.endsWith('=') ? 1 : 0);
@@ -192,13 +201,16 @@ function render(skills) {
   const state=create('span',p ? (skill.enabled?'Enabled':'Disabled') : 'Not published'); state.className='skill-state'+(p && skill.enabled?' enabled':'');
   const actions=create('div',''); actions.className='skill-actions'; heading.append(title,state,actions);
   const description=create('p',(p ?? d).metadata?.description ?? ''); description.className='skill-description'; description.title=description.textContent;
+   if(p?.pi_hook) heading.insertBefore(create('span','Pi hooks · approved'),actions);
+   if(d?.pi_hook) heading.insertBefore(create('span','Pi hooks · pending approval'),actions);
   card.append(heading,description);
   const button=(action,label,icon,handler)=>actions.append(iconButton(action,label,icon,handler));
   button('edit','Edit skill and note','edit',()=>{
    editing={base:d?.base_revision ?? revision,draft:draft_revision};
    el('name').value=name; el('name').readOnly=true;
    el('editor-panel').querySelector('summary').textContent='Edit '+name;
-   el('content').value=decode((d ?? p).files['SKILL.md']) ?? ''; el('note').value=(d ?? p).note ?? '';
+    const current=d ?? p;
+    el('content').value=decode(current.files[current.pi_hook?.skill_path ?? 'SKILL.md']) ?? ''; el('note').value=current.note ?? '';
    el('editor-panel').open=true; el('content').focus();
   });
   if (d) {
@@ -211,7 +223,10 @@ function render(skills) {
    button('review','Review draft','review',()=>{panel.open=!panel.open;});
    const reviewActions=create('div',''); reviewActions.className='form-actions';
    reviewActions.append(
-    iconButton('publish','Publish reviewed draft','publish',()=>apply(name,'publish',{base_revision:d.base_revision,draft_revision})),
+     iconButton('publish',d.pi_hook?'Approve code & publish':'Publish reviewed draft','publish',()=>{
+      if(d.pi_hook && (!panel.open || !reviewed)) return;
+      apply(name,'publish',{base_revision:d.base_revision,draft_revision,...(d.pi_hook?{hook_sha256:d.pi_hook.sha256}:{})});
+     }),
     iconButton('reject','Reject draft','reject',()=>apply(name,'reject',{draft_revision}))
    ); panel.append(reviewActions);
   }

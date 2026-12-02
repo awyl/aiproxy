@@ -91,6 +91,7 @@ struct ImportRequest {
     path: String,
     name: String,
     note: Option<String>,
+    pi_entry: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -144,7 +145,7 @@ async fn import(
     Json(req): Json<ImportRequest>,
 ) -> Result<Json<AdminSnapshot>, ApiError> {
     let imported = github
-        .import(&req.url, &req.commit, &req.path, &req.name)
+        .import(&req.url, &req.commit, &req.path, &req.name, req.pi_entry)
         .await?;
     stage(store, imported, None, req.note).await
 }

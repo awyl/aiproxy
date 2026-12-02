@@ -842,3 +842,131 @@ async fn legacy_transport_credentials_do_not_authorize_skill_drafts() {
     assert_eq!(state["skills"], json!({}));
     task.abort();
 }
+
+#[tokio::test]
+async fn pi_hooks_are_opt_in_and_bound_to_the_enabled_published_snapshot() {
+    use aiproxy::skills::{Action, SkillFile, SkillsStore, Source};
+    let dir = tempfile::tempdir().unwrap();
+    let store = SkillsStore::open(dir.path().join("aiproxy-skills.json")).unwrap();
+    let name = "hook-test";
+    let entry = "pi/index.js";
+    let md = "skills/hook-test/SKILL.md";
+    let source = Source {
+        owner: "test".into(),
+        repo: "repo".into(),
+        folder: "skills/hook-test".into(),
+        tracked_ref: None,
+        tracks_default: true,
+        commit: "a".repeat(40),
+        pi_entry: Some(entry.into()),
+    };
+    let make_files = |body: &str, code: &str| {
+        [
+            (entry.into(), SkillFile::new(code.as_bytes(), false, None)),
+            (
+                md.into(),
+                SkillFile::new(
+                    format!("---\nname: hook-test\ndescription: Test hook\n---\n{body}").as_bytes(),
+                    false,
+                    None,
+                ),
+            ),
+        ]
+        .into_iter()
+        .collect()
+    };
+    let staged = store
+        .stage_import(
+            name,
+            make_files("old instructions", "export default () => 1"),
+            source.clone(),
+            None,
+            None,
+        )
+        .unwrap();
+    let draft = staged.skills[name].draft.as_ref().unwrap();
+    let hash = draft.pi_hook.as_ref().unwrap().sha256.clone();
+    let published = store
+        .apply(
+            name,
+            Action::Publish {
+                draft_revision: draft.id,
+                base_revision: None,
+                hook_sha256: Some(hash.clone()),
+            },
+        )
+        .unwrap();
+    let id = published.skills[name].published.as_ref().unwrap().id;
+    store
+        .apply(
+            name,
+            Action::SetEnabled {
+                revision: id,
+                enabled: true,
+            },
+        )
+        .unwrap();
+    store
+        .stage_import(
+            name,
+            make_files("new private draft", "export default () => 2"),
+            source,
+            Some(id),
+            None,
+        )
+        .unwrap();
+    let (listener, app) = server::build(
+        Config::from_yaml(CFG).unwrap(),
+        dir.path().join("config.yaml"),
+    )
+    .await
+    .unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let http = reqwest::Client::new();
+    for (route, tool) in [
+        ("/mcp", "skills__load_skill"),
+        ("/mcp/skills", "load_skill"),
+    ] {
+        for include in [false, true] {
+            let mut args = json!({"name":name});
+            if include {
+                args["include_pi_hook"] = json!(true);
+            }
+            let request = http.post(format!("{base}{route}"));
+            let request = if route == "/mcp" {
+                request.header("X-MCP-Servers", "skills")
+            } else {
+                request.header("accept", "application/json, text/event-stream")
+            };
+            let raw = request.json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":tool,"arguments":args}}))
+                .send().await.unwrap().error_for_status().unwrap().text().await.unwrap();
+            let response: Value =
+                serde_json::from_str(&raw).unwrap_or_else(|e| panic!("{route}: {e}: {raw}"));
+            assert_ne!(response["result"]["isError"], true, "{route}: {response}");
+            let body: Value =
+                serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(body["revision"], id, "{response}");
+            assert!(
+                body["content"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("old instructions")
+            );
+            if include {
+                let bundle = &body["pi_hook"];
+                assert_eq!(bundle["entry"], entry);
+                assert_eq!(bundle["skill_path"], md);
+                assert_eq!(bundle["sha256"], hash);
+                assert_eq!(
+                    bundle["files"][0],
+                    json!({"path":entry,"data":"ZXhwb3J0IGRlZmF1bHQgKCkgPT4gMQ=="})
+                );
+            } else {
+                assert!(body.get("pi_hook").is_none());
+            }
+        }
+    }
+    task.abort();
+}

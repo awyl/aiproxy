@@ -4,6 +4,15 @@ All notable changes to aiproxy will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.6.0] - 2026-11-24
+
+### Added
+- **Shared Pi skill hooks** — import executable bundles from a pinned GitHub commit, approve the exact code in the Skills dashboard, and review hook-only updates as drafts.
+- **Pi startup skill loading** — set `loadSkills` in the global Pi config or load a skill on demand over MCP. Approved hooks initialize once per session without restarting Pi.
+
+### Fixed
+- Skills draft reads require a draft credential, separate from dashboard publishing.
+
 ## [0.5.0] - 2026-11-19
 
 ### Added

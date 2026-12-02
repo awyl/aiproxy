@@ -4,6 +4,9 @@ import { mkdtemp, readdir, lstat, readFile, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveSource, installSkills } from 'skills';
+import { piEntries, copyPiSkill as copyPiBundle } from './pi-bundle.mjs';
+export { piEntries };
+export const copyPiSkill = (root, dir, name, entry) => copyPiBundle(root, dir, name, entry, collect);
 
 const exec = promisify(execFile);
 const sha = value => typeof value === 'string' && /^[a-f0-9]{40}$/i.test(value);
@@ -22,6 +25,7 @@ export function validateRequest(input) {
   } else if (input.action === 'update') {
     if (!folder(input.path) || !skillName(input.name) || (input.ref != null && (typeof input.ref !== 'string' || input.ref.length > 256 || !input.ref.split('/').every(slug)))) throw new Error('Invalid saved skill source.');
   } else if (input.action !== 'discover') throw new Error('Unknown importer action.');
+  if (input.pi_entry != null && (!folder(input.pi_entry) || input.pi_entry === '.')) throw new Error('Invalid Pi extension selection.');
   return result;
 }
 
@@ -83,15 +87,35 @@ async function remoteCommit(url, ref) {
 export async function run(input) {
   input = validateRequest(input);
   const commit = input.action === 'import' ? input.commit : await remoteCommit(input.url,input.ref);
-  const url = input.action === 'discover' || input.path === '.' ? input.url : input.url+'/tree/'+commit+'/'+input.path;
+  if (input.action === 'discover' || input.pi_entry) {
+    // The skills SDK does not expose the checkout path. Resolve skills against a single pinned tree
+    // so package discovery and the selected Markdown/code cannot come from different revisions.
+    const root = await mkdtemp(join(process.cwd(),'repo-'));
+    const git = (...args) => exec('git',args,{cwd:root,timeout:90000,maxBuffer:1024*1024});
+    try {
+      await git('init','--quiet');
+      await git('fetch','--quiet','--depth','1','--no-tags',input.url,commit);
+      await git('checkout','--quiet','--detach','FETCH_HEAD');
+      if ((await git('rev-parse','HEAD')).stdout.trim() !== commit) throw new Error('Repository commit did not match the requested snapshot.');
+      if (input.action === 'discover') {
+        const discovered = await resolveSource(root,{fullDepth:true});
+        try {
+          const skills = choices(discovered.skills);
+          if (!skills.length || skills.length > 256) throw new Error('Repository contains no supported skills, or too many skills.');
+          for (const skill of skills) {
+            const entries = await piEntries(root,skill.path);
+            if (entries.length) skill.pi_entries = entries;
+          }
+          return {commit,skills};
+        } finally {await discovered.dispose();}
+      }
+      return {...await copyPiSkill(root,input.path,input.name,input.pi_entry),commit};
+    } finally {await rm(root,{recursive:true,force:true});}
+  }
+  const url = input.path === '.' ? input.url : input.url+'/tree/'+commit+'/'+input.path;
   const source = await resolveSource(url, {ref:commit, fullDepth:input.action === 'discover'});
   try {
     if (source.source.commit !== commit) throw new Error('Repository commit did not match the requested snapshot.');
-    if (input.action === 'discover') {
-      const skills = choices(source.skills);
-      if (!skills.length || skills.length > 256) throw new Error('Repository contains no supported skills, or too many skills.');
-      return {commit,skills};
-    }
     const actual = source.skills.find(skill => skill.name === input.name);
     if (!actual || (actual.path !== input.path && actual.path !== '.')) throw new Error('Selected skill was not found at the chosen folder.');
     return {...await materialize(source,input.name,process.cwd()), commit};

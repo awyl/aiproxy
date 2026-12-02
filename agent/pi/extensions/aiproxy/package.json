@@ -1,6 +1,6 @@
 {
   "name": "pi-extension-aiproxy",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Pi provider that fronts an aiproxy gateway: one provider, auto-discovered models across all three wire surfaces",
   "type": "module",
   "private": true,
@@ -21,6 +21,7 @@
     "vitest": "^4.1.11"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.29.0"
+    "@modelcontextprotocol/sdk": "^1.29.0",
+    "jiti": "2.7.0"
   }
 }
