@@ -12,6 +12,7 @@ it('shows changed and removed files as text, keeps stale reviews, and confirms r
  const settle=()=>new Promise(r=>setTimeout(r,0));
  await settle();
  expect(document.querySelector('input[type=password]')).toBeNull();
+ expect(document.body.textContent).toContain('Skill hooks run only in Pi. Other MCP clients can still load the instructions.');
  click('[data-action=review]'); await settle();
  expect(document.body.textContent).toContain('Removed gone.md');
  expect(document.body.textContent).toContain('<img src=x>'); expect(document.querySelector('img')).toBeNull();
