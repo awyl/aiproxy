@@ -1,3 +1,4 @@
+use crate::skill_install::{ApprovedInstall, InstallRecipe};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -73,6 +74,8 @@ pub struct Snapshot {
     pub source: Option<Source>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pi_hook: Option<PiHook>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install: Option<ApprovedInstall>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,6 +132,8 @@ pub struct LoadedSkill {
     pub companion_paths: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pi_hook: Option<PiHookBundle>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub install: Option<ApprovedInstall>,
 }
 
 #[derive(Debug, Serialize)]
@@ -167,10 +172,16 @@ pub enum Action {
         base_revision: Option<u64>,
         expected_draft_revision: Option<u64>,
     },
+    SetInstallDraft {
+        recipe: Option<InstallRecipe>,
+        base_revision: Option<u64>,
+        expected_draft_revision: Option<u64>,
+    },
     Publish {
         draft_revision: u64,
         base_revision: Option<u64>,
         hook_sha256: Option<String>,
+        install_sha256: Option<String>,
     },
     Reject {
         draft_revision: u64,
@@ -257,13 +268,14 @@ impl SkillsStore {
             .collect()
     }
     pub fn load(&self, name: &str) -> Result<LoadedSkill, SkillsError> {
-        self.load_with_hook(name, false)
+        self.load_for_host(name, false, false)
     }
 
-    pub(crate) fn load_with_hook(
+    pub(crate) fn load_for_host(
         &self,
         name: &str,
-        include: bool,
+        include_hook: bool,
+        include_install: bool,
     ) -> Result<LoadedSkill, SkillsError> {
         let state = self.state.lock().unwrap();
         let p = current(&state, name, None)?;
@@ -278,10 +290,11 @@ impl SkillsStore {
                 .filter(|s| s.as_str() != p.skill_path())
                 .cloned()
                 .collect(),
+            install: p.install.as_ref().filter(|_| include_install).cloned(),
             pi_hook: p
                 .pi_hook
                 .as_ref()
-                .filter(|_| include)
+                .filter(|_| include_hook)
                 .map(|hook| PiHookBundle {
                     hook: hook.clone(),
                     files: p
@@ -356,10 +369,32 @@ impl SkillsStore {
             let draft = skill.draft.as_ref().map(|p| p.id);
             match action {
                 Action::SaveTextDraft { .. } => unreachable!(),
+                Action::SetInstallDraft {
+                    recipe,
+                    base_revision,
+                    expected_draft_revision,
+                } => {
+                    check(base_revision, published)?;
+                    check(expected_draft_revision, draft)?;
+                    let mut next = skill
+                        .draft
+                        .as_ref()
+                        .or(skill.published.as_ref())
+                        .ok_or(SkillsError::Unavailable)?
+                        .clone();
+                    if draft.is_some() {
+                        check(base_revision, next.base_revision)?;
+                    }
+                    next.id = id;
+                    next.base_revision = published;
+                    next.install = recipe.map(InstallRecipe::approve).transpose()?;
+                    skill.draft = Some(next);
+                }
                 Action::Publish {
                     draft_revision,
                     base_revision,
                     hook_sha256,
+                    install_sha256,
                 } => {
                     let mut next = skill
                         .draft
@@ -373,6 +408,8 @@ impl SkillsStore {
                         .clone();
                     if next.pi_hook.as_ref().map(|hook| hook.sha256.as_str())
                         != hook_sha256.as_deref()
+                        || next.install.as_ref().map(|install| install.sha256.as_str())
+                            != install_sha256.as_deref()
                     {
                         return Err(SkillsError::Conflict);
                     }
@@ -441,7 +478,9 @@ impl SkillsStore {
             let id = state.next_id;
             let skill = draft_target(state, name, base, None)?;
             let note = note.or_else(|| skill.published.as_ref().and_then(|p| p.note.clone()));
-            skill.draft = Some(snapshot(name, id, base, files, note, Some(source))?);
+            let mut next = snapshot(name, id, base, files, note, Some(source))?;
+            next.install = skill.published.as_ref().and_then(|p| p.install.clone());
+            skill.draft = Some(next);
             Ok(())
         })
     }
@@ -540,7 +579,9 @@ fn stage_text(
     }
     let source = existing.and_then(|p| p.source.clone());
     let note = note.unwrap_or_else(|| existing.and_then(|p| p.note.clone()));
-    skill.draft = Some(snapshot(name, id, base, files, note, source)?);
+    let mut next = snapshot(name, id, base, files, note, source)?;
+    next.install = existing.and_then(|p| p.install.clone());
+    skill.draft = Some(next);
     Ok(())
 }
 fn snapshot(
@@ -560,6 +601,7 @@ fn snapshot(
         metadata,
         source,
         pi_hook,
+        install: None,
     })
 }
 fn validate_snapshot(
@@ -634,6 +676,11 @@ fn validate_state(state: &AdminSnapshot) -> Result<(), SkillsError> {
             }
             let (metadata, pi_hook) =
                 validate_snapshot(name, &p.files, p.note.as_deref(), p.source.as_ref())?;
+            if let Some(install) = &p.install
+                && install.recipe.validated_digest()? != install.sha256
+            {
+                return Err(invalid("invalid install recipe digest"));
+            }
             if metadata != p.metadata || pi_hook != p.pi_hook {
                 return Err(invalid("invalid skill metadata"));
             }

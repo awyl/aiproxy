@@ -110,7 +110,8 @@ export function createSkillHookActivator(pi: ExtensionAPI) {
     virtualModules: { "@earendil-works/pi-coding-agent": host },
   });
 
-  return async (origin: string, skill: LoadedSkill, ctx: ExtensionContext, event?: SessionStartEvent) => {
+  return async (origin: string, skill: LoadedSkill, ctx: ExtensionContext, event?: SessionStartEvent,
+    local?: { names: Set<string>; assertConnected(): void }) => {
     if (closed) throw new Error("Cannot load a Pi hook after session shutdown");
     const key = origin + "/" + skill.name;
     const previous = slots.get(key);
@@ -138,17 +139,34 @@ export function createSkillHookActivator(pi: ExtensionAPI) {
       const register = await jiti.import(join(dir,bundle.entry), { default: true });
       if (typeof register !== "function") throw new Error("Pi hook entry must export an extension factory");
       const startup: LifecycleHook<SessionStartEvent>[] = [];
+      const pending: Array<() => void> = [];
+      let ready = !local;
+      const subscribe = (fn: () => () => void) => {
+        if (ready) return fn();
+        let unsubscribe: (() => void) | undefined;
+        let cancelled = false;
+        pending.push(() => { if (!cancelled) unsubscribe = fn(); });
+        return () => { cancelled = true; unsubscribe?.(); };
+      };
       await register({
         ...pi,
+        ...(local && { registerTool: (tool: Parameters<ExtensionAPI["registerTool"]>[0]) => {
+          if (local.names.has(tool.name)) throw new Error(`Pi hook tool name collides with local MCP: ${tool.name}`);
+          pi.registerTool(tool);
+        } }),
         on: (name: string, handler: LifecycleHook<SessionStartEvent> | LifecycleHook<SessionShutdownEvent>) => {
           // On old Pi an appended handler can run in the current dispatch.
           if (name === "session_start") return capture(startup, handler as LifecycleHook<SessionStartEvent>);
           // Keep the downloaded files until these callbacks have finished.
-          if (name === "session_shutdown") return capture(shutdown, handler as LifecycleHook<SessionShutdownEvent>);
-          return Reflect.apply(pi.on, pi, [name, handler]);
+          if (name === "session_shutdown") return subscribe(() => capture(shutdown, handler as LifecycleHook<SessionShutdownEvent>));
+          return subscribe(() => Reflect.apply(pi.on, pi, [name, handler]));
         },
       });
+      local?.assertConnected();
       for (const initialize of [...startup]) await initialize(event ?? {type: "session_start", reason: "startup"}, ctx);
+      local?.assertConnected();
+      ready = true;
+      for (const attach of pending) attach();
     }).catch(error => {
       throw new Error(`Pi hook for ${skill.name} failed; start a new session before retrying: ${error instanceof Error ? error.message : String(error)}`);
     });

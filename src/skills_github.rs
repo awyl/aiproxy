@@ -551,6 +551,7 @@ if(input.action==='discover'){
                     draft_revision: draft,
                     base_revision: None,
                     hook_sha256: None,
+                    install_sha256: None,
                 },
             )
             .unwrap();

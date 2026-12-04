@@ -203,3 +203,115 @@ it("adds MCP instructions without freezing the structured prompt before another 
   expect(await handle(event)).toBeUndefined();
   expect(event.systemPromptOptions.sections).toEqual({other:"Another extension",aiproxy_mcp:"MCP instructions"});
 });
+
+it("installs first, suppresses duplicate loads, and does not expose install metadata in the public tool", async () => {
+  const pi = stubPi(), notify = vi.fn();
+  const client = stubClient([{name:"skills__load_skill",inputSchema:{properties:{include_install:{},include_pi_hook:{}}}}]);
+  const callTool = vi.spyOn(client,"callTool").mockImplementation(async ({arguments:args}) => ({
+    content:[{type:"text",text:JSON.stringify({name:args!.name,revision:1,content:"instructions for " + args!.name,install:{recipe:"not an approved recipe"}})}],
+  }));
+  await registerMcpTools(pi as never, {base:"https://proxy.test/v1",apiKey:"",trustedSkillOrigin:"https://proxy.test",
+    ...{installSkills:["fixture"],trustedInstallBase:"https://proxy.test/v1"},loadSkills:["plain","fixture"]}, async () => client);
+  const handler = (name:string) => pi.on.mock.calls.find(([event]) => event === name)?.[1];
+  const ctx={hasUI:true,ui:{notify}};
+  await handler("session_start")({type:"session_start",reason:"startup"},ctx);
+  expect(callTool.mock.calls.map(([params]) => params.arguments)).toEqual([
+    {name:"fixture",include_pi_hook:true,include_install:true},
+    {name:"plain",include_pi_hook:true},
+  ]);
+  expect(notify).toHaveBeenCalledWith(expect.stringMatching(/installSkills: fixture: .*recipe/),"warning");
+  expect(await handler("before_agent_start")({systemPrompt:"base"})).toEqual({systemPrompt:"base\n\ninstructions for plain"});
+  const tool = pi.registerTool.mock.calls[0][0];
+  const out = await tool.execute("id",{name:"fixture",include_install:true},undefined,undefined,ctx);
+  expect(callTool.mock.lastCall?.[0].arguments).toEqual({name:"fixture",include_pi_hook:true});
+  expect(JSON.parse(out.content[0].text)).toEqual({name:"fixture",revision:1,content:"instructions for fixture"});
+});
+
+it("does not request an install from a project URL even at the same origin", async () => {
+  const pi = stubPi();
+  const client = stubClient([{ name: "skills__load_skill", inputSchema: { properties: { include_install: {} } } }]);
+  const call = vi.spyOn(client, "callTool");
+  await registerMcpTools(pi as never, {
+    base: "https://proxy.test/project/v1", apiKey: "", mcpServers: "skills",
+    trustedSkillOrigin: "https://proxy.test", trustedInstallBase: "https://proxy.test/v1",
+    installSkills: ["fixture"], loadSkills: ["fixture"],
+  }, async () => client);
+  expect(pi.on.mock.calls.some(([name]) => name === "session_start")).toBe(false);
+  expect(call).not.toHaveBeenCalled();
+});
+
+it.each(["normal","hook-collision","prefix-collision","large"])("exposes compact local MCP tools during startup (%s)", async (mode) => {
+  const collide = mode === "hook-collision";
+  const large = mode === "large";
+  const prefixCollision = mode === "prefix-collision";
+  const alias = prefixCollision ? "f1_hello" : "hello";
+  const {createHash} = await import("node:crypto");
+  const installer = vi.spyOn(await import("../skill-install.ts"),"ensureSkillInstall").mockResolvedValue({packageDir:"/fixture"});
+  const local = stubClient([{name:"hello"}]);
+  const close = vi.spyOn(local,"close");
+  const call = vi.spyOn(local,"callTool");
+  const disconnect = new AbortController();
+  const connect = vi.spyOn(await import("../skill-local-mcp.ts"),"connectSkillMcp").mockResolvedValue({
+    tools:(large ? ["hello", ...Array.from({length:273},(_,i)=>"a".repeat(61)+i)]
+      : prefixCollision ? ["hello","f_hello","other"] : ["hello"])
+      .map(name=>({name,inputSchema:{type:"object"}})),
+    client:local as never,disconnected:disconnect.signal,
+  });
+  try {
+    const pi=stubPi(), record=vi.fn(), notify=vi.fn();
+    const active=new Set<string>();
+    const getAllTools=()=>[{name:"tool_search"}, ...pi.registerTool.mock.calls.map(([tool])=>tool)];
+    pi.registerTool.mockImplementation(tool=>{
+      if (tool.exposure === "deferred" || tool.exposure === "hidden") active.delete(tool.name);
+      else active.add(tool.name);
+    });
+    if (prefixCollision) pi.registerTool({name:"hello"});
+    let closed = false;
+    close.mockImplementation(async()=>{ closed=true; disconnect.abort(); });
+    const getActiveTools=()=>[...active];
+    const setActiveTools=(names:string[])=>{active.clear(); for(const name of names) active.add(name);};
+    const name="fixture";
+    const content="Fixture";
+    const entry=`export default pi => {
+      pi.on("session_start",()=>pi.record(pi.getAllTools().some(tool=>tool.name===${JSON.stringify(alias)})));
+      ${collide ? 'pi.registerTool({name:"hello"});' : ''}
+    };`;
+    const files=[{path:"SKILL.md",data:Buffer.from(content).toString("base64")},{path:"hook.ts",data:Buffer.from(entry).toString("base64")}];
+    const sha256=createHash("sha256").update(files.map(f=>f.path+"\0"+f.data+"\n").join("")).digest("hex");
+    const client=stubClient([{name:"skills__load_skill",inputSchema:{properties:{include_install:{},include_pi_hook:{}}}}],{
+      content:[{type:"text",text:JSON.stringify({name,revision:1,content,install:{},pi_hook:{entry:"hook.ts",skill_path:"SKILL.md",sha256,files}})}],
+    });
+    await registerMcpTools({...pi,record,getAllTools,getActiveTools,setActiveTools} as never,{
+      base:"https://proxy.test/v1",apiKey:"",trustedSkillOrigin:"https://proxy.test",trustedInstallBase:"https://proxy.test/v1",installSkills:[name],
+    },async()=>client);
+    const handler=(event:string)=>pi.on.mock.calls.find(([ev])=>ev===event)?.[1];
+    try {
+      await handler("session_start")({type:"session_start",reason:"startup"},{hasUI:true,ui:{notify}});
+      if (collide) {
+        expect(record).not.toHaveBeenCalled();
+        expect(closed).toBe(true);
+        expect(notify).toHaveBeenCalledWith(expect.stringMatching(/collid/i),"warning");
+      } else {
+        expect(record).toHaveBeenCalledWith(true);
+        const tools = getAllTools();
+        const registered = tools.findLast(tool=>tool.name===alias);
+        expect(registered?.exposure).toBe(large ? "deferred" : undefined);
+        expect(active.has(alias)).toBe(!large);
+        if (large) {
+          expect(active.has("tool_search")).toBe(true);
+          expect(tools.filter(tool=>tool.exposure==="deferred")).toHaveLength(274);
+          expect(tools.every(tool=>tool.name.length<=64)).toBe(true);
+        }
+        if (prefixCollision) expect([...active]).toEqual(expect.arrayContaining(["hello","f_hello","f1_hello","other"]));
+        await registered.execute("id", {}, undefined);
+        expect(call).toHaveBeenCalledWith({name:"hello",arguments:{}},undefined,{signal:undefined});
+        disconnect.abort();
+        if (large) expect(getAllTools().findLast(tool=>tool.name===alias)?.exposure).toBe("hidden");
+      }
+      expect(active.has(alias)).toBe(false);
+      if (prefixCollision) expect(active.has("hello")).toBe(true);
+    } finally {
+      for(const [event,run] of pi.on.mock.calls) if(event==="session_shutdown") await run();
+    }
+  } finally { connect.mockRestore(); installer.mockRestore(); }
+});

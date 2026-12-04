@@ -43,10 +43,13 @@ its connection settings from its **own per-machine config file**
   living in env.
 - `mcpServers` (optional) → comma-separated MCP multiplexer selection
   (`X-MCP-Servers` header value; per-server tokens in `name:token` form pass
-  through). Omit to stay model-provider only unless `loadSkills` is set.
+  through). Either startup skill list adds the `skills` backend automatically.
 - `loadSkills` (optional, global only) → comma-separated skill names to load
   during session startup, e.g. `"using-superpowers,ponytail,i-have-adhd"`.
   Includes the `skills` backend automatically.
+- `installSkills` (optional, global only) → comma-separated skill names to
+  install and load during startup. Runs first and wins over `loadSkills`
+  for duplicate names.
 
 ### Precedence
 
@@ -104,6 +107,38 @@ tool call both load it. Start a new Pi session to use an updated hook.
 Thinking levels come from the same catalog metadata (`thinkingLevelMap`), so
 whatever pi knows about a model applies through the proxy. There is no local
 override file: `models.json` is not read.
+
+## Local skill dependencies
+
+Set `"installSkills": "my-skill"` in `~/.pi/agent/aiproxy.json` and set its
+global `baseUrl`. A project cannot add install entries or redirect them.
+Under **Skills → Edit Pi install recipe**, stage and publish a definition like:
+
+```json
+{
+  "package": "example",
+  "version": "1.2.3",
+  "integrity": "sha512-<exact registry tarball digest>",
+  "mcp": { "bin": "example", "args": ["--stdio"] }
+}
+```
+
+Omit `mcp` if the package does not expose MCP tools. This path requires
+npm 12+ and the `flock` utility on the Pi host. Pi installs from the public npm
+registry under `~/.pi/agent/aiproxy-skill-installs/`, without lifecycle scripts
+or global npm changes. Install OS packages or analysis engines separately.
+The optional MCP process runs with your permissions and can access your
+files; this is not a sandbox. Pi does not pass its proxy token into the process.
+Tools keep their upstream names. Only a colliding name gets a short prefix
+(for example, `r_` for REA), with a number added if needed.
+Servers with more than 64 tools use Pi's built-in `tool_search` instead of
+declaring their entire catalog to the model. Pi stops the process on session
+shutdown. The process starts in a writable per-skill `run/` directory, separate
+from the verified package files. A changed recipe requires confirmation in interactive Pi; without
+confirmation (including headless startup), Pi skips that skill. Unchanged recipes
+reuse the verified install. Removing the config entry does not uninstall files.
+Both lists use the same instruction behavior: Pi adds plain skill instructions
+at startup; hook-bearing skills control their own prompt contributions.
 
 ## Install
 

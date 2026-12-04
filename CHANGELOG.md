@@ -4,6 +4,12 @@ All notable changes to aiproxy will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.7.0] - 2026-12-03
+
+### Added
+- **Pi startup skill installation** — list a shared skill once in `installSkills` to install or verify its dashboard-approved npm package, connect its local MCP tools, and load its instructions and approved hooks before the first prompt. A changed install recipe requires local confirmation.
+- Large local MCP catalogs use Pi's tool search. Tools keep their upstream names unless a name collides.
+
 ## [0.6.0] - 2026-11-24
 
 ### Added
