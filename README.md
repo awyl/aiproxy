@@ -500,7 +500,16 @@ includes the `skills` backend automatically. Hook code can come only from the
 explicit global `baseUrl` (HTTPS or loopback HTTP) and runs with Pi's
 permissions. A project cannot grant trust or set the startup list. Hooks
 activate once per skill per session; begin a new session to use an updated
-hook or stop one already loaded. There is no separate MCP connection.
+hook or stop one already loaded. There is no separate MCP connection for hooks.
+
+For a skill that needs an npm package on the Pi machine, use **Edit Pi install
+recipe** on `/skills`, then review and publish the draft. The recipe specifies
+an exact npm package and version, its `sha512-…` tarball integrity, and
+optionally a package `bin` and its argument array for a local stdio MCP server.
+Add `"installSkills": "my-skill"` to the global Pi config. Do not also list the
+skill in `loadSkills`: Pi installs or verifies the package, connects its local
+tools if declared, and uses the same startup skill loader. See the
+[Pi extension's install requirements](agent/pi/extensions/aiproxy/README.md#local-skill-dependencies).
 
 A stock Streamable HTTP MCP client can read instructions from `/mcp/skills`
 without a token. It does not install Pi hooks.

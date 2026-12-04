@@ -14,6 +14,7 @@ pub mod provider;
 pub mod providers;
 pub mod server;
 pub mod setup;
+mod skill_install;
 pub mod skills;
 mod skills_api;
 pub mod skills_fetch;

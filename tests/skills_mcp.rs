@@ -162,15 +162,30 @@ async fn skills_mcp_wire_and_auth() {
     let draft = snapshot["skills"]["example"]["draft"]["id"]
         .as_u64()
         .unwrap();
-    let snapshot: Value = admin(json!({"action":"publish","draft_revision":draft}))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let recipe = json!({"package":"fixture","version":"1.0.0","integrity":format!("sha512-{}==", "A".repeat(86))});
+    let staged: Value = admin(
+        json!({"action":"set_install_draft","recipe":recipe,"expected_draft_revision":draft}),
+    )
+    .send()
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let draft = &staged["skills"]["example"]["draft"];
+    let digest = &draft["install"]["sha256"];
+    let snapshot: Value =
+        admin(json!({"action":"publish","draft_revision":draft["id"],"install_sha256":digest}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
     let revision = snapshot["skills"]["example"]["published"]["id"]
         .as_u64()
         .unwrap();
@@ -212,6 +227,18 @@ async fn skills_mcp_wire_and_auth() {
         load.contains("BODY-CANARY") && load.contains("NOTE-CANARY"),
         "{load}"
     );
+    assert!(!load.contains("sha512-"), "{load}");
+    let load_install = || {
+        call(
+            "load_skill",
+            json!({"name":"example","include_install":true}),
+        )
+    };
+    let installed = load_install().send().await.unwrap().text().await.unwrap();
+    assert!(
+        installed.contains(digest.as_str().unwrap()) && installed.contains("BODY-CANARY"),
+        "{installed}"
+    );
     let bundle = || {
         http.get(url.replace(
             "/mcp/skills",
@@ -226,6 +253,16 @@ async fn skills_mcp_wire_and_auth() {
         .error_for_status()
         .unwrap();
     assert_eq!(bundle().send().await.unwrap().status(), 404);
+    assert!(
+        !load_install()
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+            .contains("sha512-")
+    );
     admin(json!({"action":"remove","revision":revision}))
         .send()
         .await
@@ -233,6 +270,16 @@ async fn skills_mcp_wire_and_auth() {
         .error_for_status()
         .unwrap();
     assert_eq!(bundle().send().await.unwrap().status(), 404);
+    assert!(
+        !load_install()
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+            .contains("sha512-")
+    );
     server.abort();
 }
 
@@ -886,6 +933,36 @@ async fn pi_hooks_are_opt_in_and_bound_to_the_enabled_published_snapshot() {
         .unwrap();
     let draft = staged.skills[name].draft.as_ref().unwrap();
     let hash = draft.pi_hook.as_ref().unwrap().sha256.clone();
+    let recipe = json!({"package":"fixture","version":"1.0.0","integrity":format!("sha512-{}==", "A".repeat(86))});
+    let staged = store
+        .apply(
+            name,
+            serde_json::from_value(json!({
+                "action":"set_install_draft", "expected_draft_revision":draft.id, "recipe":recipe,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let draft = staged.skills[name].draft.as_ref().unwrap();
+    let install_hash = draft.install.as_ref().unwrap().sha256.clone();
+    for (hook_sha256, install_sha256) in [
+        (None, Some(install_hash.clone())),
+        (Some(hash.clone()), None),
+    ] {
+        assert!(
+            store
+                .apply(
+                    name,
+                    Action::Publish {
+                        draft_revision: draft.id,
+                        base_revision: None,
+                        hook_sha256,
+                        install_sha256,
+                    }
+                )
+                .is_err()
+        );
+    }
     let published = store
         .apply(
             name,
@@ -893,6 +970,7 @@ async fn pi_hooks_are_opt_in_and_bound_to_the_enabled_published_snapshot() {
                 draft_revision: draft.id,
                 base_revision: None,
                 hook_sha256: Some(hash.clone()),
+                install_sha256: Some(install_hash.clone()),
             },
         )
         .unwrap();
@@ -932,6 +1010,7 @@ async fn pi_hooks_are_opt_in_and_bound_to_the_enabled_published_snapshot() {
             let mut args = json!({"name":name});
             if include {
                 args["include_pi_hook"] = json!(true);
+                args["include_install"] = json!(true);
             }
             let request = http.post(format!("{base}{route}"));
             let request = if route == "/mcp" {
@@ -955,6 +1034,10 @@ async fn pi_hooks_are_opt_in_and_bound_to_the_enabled_published_snapshot() {
                     .ends_with("old instructions")
             );
             if include {
+                assert_eq!(
+                    body["install"],
+                    json!({"recipe":recipe,"sha256":install_hash})
+                );
                 let bundle = &body["pi_hook"];
                 assert_eq!(bundle["entry"], entry);
                 assert_eq!(bundle["skill_path"], md);
@@ -965,6 +1048,7 @@ async fn pi_hooks_are_opt_in_and_bound_to_the_enabled_published_snapshot() {
                 );
             } else {
                 assert!(body.get("pi_hook").is_none());
+                assert!(body.get("install").is_none());
             }
         }
     }

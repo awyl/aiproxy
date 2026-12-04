@@ -23,6 +23,7 @@ type RawConfig = {
   apiKey?: string;
   mcpServers?: string | string[];
   loadSkills?: string;
+  installSkills?: string;
 };
 
 function readConfigFile(path: string): RawConfig | undefined {
@@ -41,12 +42,20 @@ function readConfigFile(path: string): RawConfig | undefined {
  * Global ~/.pi/agent/aiproxy.json is the default; project .pi/aiproxy.json
  * overrides individual fields (per-field merge, like pi's mcp.json).
  */
+function skillNames(value: unknown): string[] {
+  return typeof value === "string"
+    ? [...new Set(value.split(",").map(name => name.trim()).filter(validSkillName))]
+    : [];
+}
+
 export function loadConfig(cwd = process.cwd()): {
   base: string;
   apiKey: string;
   token?: string;
   mcpServers?: string | string[];
   loadSkills: string[];
+  installSkills: string[];
+  trustedInstallBase?: string;
   trustedSkillOrigin?: string;
 } {
   const global = readConfigFile(join(homedir(), ".pi/agent/aiproxy.json")) ?? {};
@@ -58,10 +67,12 @@ export function loadConfig(cwd = process.cwd()): {
   const token = apiKey.startsWith("$")
     ? process.env[apiKey.slice(1)]?.trim()
     : apiKey || undefined;
-  const loadSkills = typeof global.loadSkills === "string"
-    ? [...new Set(global.loadSkills.split(",").map(name => name.trim()).filter(validSkillName))]
-    : [];
-  return { base, apiKey, token, mcpServers: merged.mcpServers, loadSkills, trustedSkillOrigin: skillOrigin(global.baseUrl?.trim()) };
+  const globalBase = global.baseUrl?.trim();
+  return {
+    base, apiKey, token, mcpServers: merged.mcpServers,
+    loadSkills: skillNames(global.loadSkills), installSkills: skillNames(global.installSkills),
+    trustedSkillOrigin: skillOrigin(globalBase), trustedInstallBase: globalBase,
+  };
 }
 
 export default async function (pi: ExtensionAPI) {

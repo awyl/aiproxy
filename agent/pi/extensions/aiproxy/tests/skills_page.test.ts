@@ -58,7 +58,7 @@ it('discovers repository skills, selects a folder and imports the pinned revisio
  try {
   const document=dom.window.document, settle=()=>new Promise(r=>setTimeout(r,0));
   await settle();
-  expect(document.getElementById('hooks-reminder')?.textContent).toMatch(/hooks.*locally/i);
+  expect(document.getElementById('hooks-reminder')?.textContent).toMatch(/local npm dependencies.*for Pi/i);
   const folder=document.getElementById('folder') as HTMLInputElement;
   folder.value='https://github.com/test/repo';
   (document.getElementById('find-skills') as HTMLButtonElement).click(); await settle();
@@ -198,5 +198,25 @@ it('imports the discovered Pi entry and requires exact code approval', async () 
   expect(d.querySelector('.skill-review')?.textContent).toContain(digest);
   publish.click(); await settle();
   expect(calls.at(-1)?.body).toEqual({action:'publish',base_revision:null,draft_revision:2,hook_sha256:digest});
+ } finally {dom.window.close();}
+});
+
+it('reviews the complete Pi install recipe and sends the exact digest', async () => {
+ const page=readFileSync(new URL('../../../../../src/skills_page.html',import.meta.url),'utf8');
+ const recipe={package:'fixture',version:'1.2.3',integrity:'sha512-fixture',mcp:{bin:'test-mcp',args:['--stdio']}};
+ const snapshot={skills:{example:{draft:{id:2,base_revision:null,files:{},install:{recipe,sha256:'digest'}}}}};
+ const posts:unknown[]=[];
+ const dom=new JSDOM(page,{url:'https://proxy.test/skills',runScripts:'dangerously',beforeParse(w){w.fetch=(async (_:unknown,init?:RequestInit)=>{
+  if(init?.body) posts.push(JSON.parse(String(init.body)));
+  return Response.json(snapshot);
+ }) as typeof w.fetch;}});
+ try {
+  const click=(s:string)=>(dom.window.document.querySelector(s) as HTMLButtonElement).click();
+  const settle=()=>new Promise(r=>setTimeout(r,5));
+  await settle();
+  click('[data-action=review]'); await settle();
+  expect(dom.window.document.body.textContent).toContain('--stdio');
+  click('[data-action=publish]'); await settle();
+  expect(posts).toEqual([{action:'publish',base_revision:null,draft_revision:2,install_sha256:'digest'}]);
  } finally {dom.window.close();}
 });

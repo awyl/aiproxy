@@ -56,18 +56,24 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}code{overflow-wrap:anywhere}
 <details class="form-panel" id="import-panel"><summary>Import skill</summary>
 <form id="import"><label for="folder">Repository URL</label><input id="folder" type="url" required placeholder="https://github.com/owner/repo">
 <div class="form-actions"><button type="button" id="find-skills">Find skills</button></div>
-  <p class="setup-reminder" id="hooks-reminder">Declared Pi extensions can be imported for code review. Other agent hooks, MCP servers and tools still need to be installed locally.</p>
+  <p class="setup-reminder" id="hooks-reminder">Declared Pi extensions can be imported for code review. Stage local npm dependencies separately for Pi using Edit Pi install recipe.</p>
 <div id="import-selection" hidden><label for="skill-choice">Skill</label><select id="skill-choice" required></select>
 <p class="skill-description" id="skill-description"></p>
 <div id="pi-entry-row" hidden><label for="pi-entry">Pi extension</label><select id="pi-entry"></select></div>
 <label for="import-note">Note to agents</label><textarea id="import-note" rows="3" placeholder="Local setup or extra guidance (optional)"></textarea>
 <div class="form-actions"><button class="primary">Import as draft</button></div></div></form></details>
 <details class="agent-access"><summary>Agent draft access</summary><p>Generate a temporary token when an agent asks to create or edit a skill draft. Give it to the agent to pass as draft_token in save_skill_draft. It cannot publish skills. A new token replaces the old one.</p><button id="generate-draft-token">Generate draft token</button><button id="revoke-draft-token">Revoke draft token</button><p id="draft-grant" hidden><code id="draft-secret"></code> · <span id="draft-expiry"></span></p></details>
+<details class="form-panel" id="install-panel" hidden><summary>Pi install recipe</summary>
+<form id="install-editor">
+<p>Pi runs this package locally with the user's permissions. Review the exact npm package, SHA-512 integrity, and optional executable and arguments.</p>
+<label for="install-recipe">Install recipe (JSON)</label><textarea id="install-recipe" rows="8" placeholder='{"package":"example","version":"1.2.3","integrity":"sha512-…","mcp":{"bin":"example","args":["--stdio"]}}'></textarea>
+<p>Leave blank to remove the recipe.</p>
+<button class="primary">Stage recipe for review</button></form></details>
 </section>
 <script>
 const el = id => document.getElementById(id);
 const create = (tag, text) => {const node = document.createElement(tag); node.textContent = text; return node;};
-let editing = null, busy = false, grantTimer;
+let editing = null, installEditing = null, busy = false, grantTimer;
 function clearGrant() {
   clearTimeout(grantTimer);
   el('draft-secret').textContent = '';
@@ -113,6 +119,15 @@ el('editor').onsubmit = event => {
   event.preventDefault();
   apply(el('name').value, 'save_text_draft', {content:el('content').value,note:el('note').value || null,base_revision:editing?.base ?? null,expected_draft_revision:editing?.draft ?? null},reset);
 };
+el('install-editor').onsubmit = event => {
+  event.preventDefault();
+  if (!installEditing) return;
+  let recipe;
+  try {recipe = JSON.parse(el('install-recipe').value.trim() || 'null');}
+  catch (_) {el('status').textContent = 'Enter a valid JSON recipe.'; return;}
+  const {name, ...revisions} = installEditing;
+  apply(name,'set_install_draft',{...revisions,recipe},()=>{el('install-panel').hidden=true; installEditing=null;});
+};
 let discovery=null, searchGeneration=0;
 function clearDiscovery() {
  discovery=null; searchGeneration++;
@@ -156,6 +171,10 @@ function review(panel, current, draft) {
   const files = current?.files ?? {};
   const line = (label, value) => panel.append(create('strong',label),create('pre',value ?? '(none)'));
   if (draft.pi_hook) line('Executable Pi extension — '+draft.pi_hook.entry,draft.pi_hook.sha256);
+  if (draft.install || current?.install) {
+    line('Published Pi install recipe',current?.install && JSON.stringify(current.install.recipe,null,2));
+    line('Draft Pi install recipe',draft.install && JSON.stringify(draft.install.recipe,null,2));
+  }
   if (draft.source) panel.append(create('p',draft.source.owner+'/'+draft.source.repo+'/'+draft.source.folder+' @ '+draft.source.commit));
   if (draft.note !== (current?.note ?? null)) {line('Previous Note to agents',current?.note);line('Draft Note to agents',draft.note);}
   for (const path of new Set([...Object.keys(files), ...Object.keys(draft.files)])) {
@@ -213,6 +232,14 @@ function render(skills) {
     el('content').value=decode(current.files[current.pi_hook?.skill_path ?? 'SKILL.md']) ?? ''; el('note').value=current.note ?? '';
    el('editor-panel').open=true; el('content').focus();
   });
+  button('edit-install','Edit Pi install recipe','edit',()=>{
+   installEditing={name,base_revision:d?.base_revision ?? revision,expected_draft_revision:draft_revision};
+   const install=(d ?? p).install;
+   el('install-recipe').value=install ? JSON.stringify(install.recipe,null,2) : '';
+   el('install-panel').hidden=false;
+   el('install-panel').open=true;
+   el('install-recipe').focus();
+  });
   if (d) {
    const panel=create('details',''); panel.className='skill-review'; panel.append(create('summary','Review draft · revision '+draft_revision));
    let reviewed=false;
@@ -223,9 +250,9 @@ function render(skills) {
    button('review','Review draft','review',()=>{panel.open=!panel.open;});
    const reviewActions=create('div',''); reviewActions.className='form-actions';
    reviewActions.append(
-     iconButton('publish',d.pi_hook?'Approve code & publish':'Publish reviewed draft','publish',()=>{
-      if(d.pi_hook && (!panel.open || !reviewed)) return;
-      apply(name,'publish',{base_revision:d.base_revision,draft_revision,...(d.pi_hook?{hook_sha256:d.pi_hook.sha256}:{})});
+     iconButton('publish',d.pi_hook || d.install?'Approve code & publish':'Publish reviewed draft','publish',()=>{
+      if((d.pi_hook || d.install || p?.install) && (!panel.open || !reviewed)) return;
+      apply(name,'publish',{base_revision:d.base_revision,draft_revision,...(d.pi_hook?{hook_sha256:d.pi_hook.sha256}:{}),...(d.install?{install_sha256:d.install.sha256}:{})});
      }),
     iconButton('reject','Reject draft','reject',()=>apply(name,'reject',{draft_revision}))
    ); panel.append(reviewActions);
