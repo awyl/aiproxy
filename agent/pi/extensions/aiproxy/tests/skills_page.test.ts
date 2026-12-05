@@ -197,14 +197,58 @@ it('starts with a compact skill list, labelled icon actions and collapsed forms'
   const editor=document.querySelector('#editor-panel') as HTMLDetailsElement;
   const importer=document.querySelector('#import-panel') as HTMLDetailsElement;
   expect(editor.open).toBe(false); expect(importer.open).toBe(false);
+  const list=document.getElementById('skills')!;
+  const access=document.querySelector('.agent-access')!;
+  for (const control of [editor,importer,access]) {
+   expect(control.parentElement).toBe(list.parentElement);
+   expect(control.compareDocumentPosition(list) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  }
   expect(editor.querySelector('summary')?.textContent).toBe('New skill');
   expect(importer.querySelector('summary')?.textContent).toBe('Import skill');
   expect(document.querySelector('#ref')).toBeNull();
   expect(document.querySelector('label[for="folder"]')?.textContent).toBe('Repository URL');
   (row.querySelector('[data-action=edit]') as HTMLButtonElement).click();
   expect(editor.open).toBe(true);
+  expect(editor.closest('article')).toBe(row);
   expect((document.querySelector('#note') as HTMLTextAreaElement).value).toBe('Keep this note');
   expect((document.querySelector('#content') as HTMLTextAreaElement).value).toBe('skill body');
+  (document.getElementById('new') as HTMLButtonElement).click();
+  expect(editor.closest('article')).toBeNull();
+  expect(editor.compareDocumentPosition(list) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+ } finally {dom.window.close();}
+});
+
+it('links to the pinned GitHub skill and views the published revision inside its card',async()=>{
+ const page=readFileSync(new URL('../../../../../src/skills_page.html',import.meta.url),'utf8');
+ const file=(value:string)=>({data:btoa(value),executable:false});
+ const source={owner:'owner',repo:'repo',folder:'skills/example',commit:'a'.repeat(40)};
+ const published={id:3,source,note:'published note',files:{'skills/example/SKILL.md':file('<img src=x>'),'reference.md':file('published reference')},
+  pi_hook:{entry:'pi/start.ts',skill_path:'skills/example/SKILL.md',sha256:'hook-digest'},
+  install:{recipe:{package:'fixture'},sha256:'9706e78973ab3cf7efe5a3fd78fd2bd13bb19af9e49996ca62c1d1fe64153278'}};
+ const draft={id:4,base_revision:3,source:{...source,commit:'b'.repeat(40)},files:{'SKILL.md':file('draft only')}};
+ const skills={imported:{published,draft},local:{published:{id:1,files:{}}},newImport:{draft:{...draft,source:{...source,folder:'.'}}}};
+ const dom=new JSDOM(page,{url:'https://proxy.test/skills',runScripts:'dangerously',beforeParse(w){
+  w.TextDecoder=TextDecoder; w.fetch=(async()=>Response.json({skills})) as typeof w.fetch;
+ }});
+ try {
+  const d=dom.window.document; await new Promise(r=>setTimeout(r,0));
+  const [card,local,newImport]=d.querySelectorAll('article');
+  const link=card.querySelector<HTMLAnchorElement>('a[data-action=source]');
+  expect(link?.href).toBe('https://github.com/owner/repo/tree/'+source.commit+'/skills/example');
+  expect(link?.getAttribute('aria-label')).toBe('View on GitHub');
+  expect(link?.querySelector('svg')).toBeTruthy();
+  expect(local.querySelector('[data-action=source]')).toBeNull();
+  expect(newImport.querySelector<HTMLAnchorElement>('[data-action=source]')?.href).toBe('https://github.com/owner/repo/tree/'+source.commit);
+  expect(newImport.querySelector('[data-action=view]')).toBeNull();
+  card.querySelector<HTMLButtonElement>('[data-action=view]')!.click(); await new Promise(r=>setTimeout(r,0));
+  const panel=card.querySelector<HTMLDetailsElement>('.skill-current')!;
+  expect(panel.open).toBe(true);
+  expect(panel.querySelector('summary')?.textContent).toContain('revision 3');
+  for(const value of ['<img src=x>','published note','published reference','fixture','pi/start.ts','hook-digest']) expect(panel.textContent).toContain(value);
+  expect([...panel.querySelectorAll('strong')].map(node=>node.textContent)).toContain('Pi install recipe');
+  expect([...panel.querySelectorAll('pre')].map(node=>node.textContent)).toContain(published.install.sha256);
+  expect(panel.querySelector('img')).toBeNull();
+  expect(panel.textContent).not.toContain('draft only');
  } finally {dom.window.close();}
 });
 

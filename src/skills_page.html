@@ -27,9 +27,9 @@ button:disabled{opacity:.5;cursor:default}
 .icon-button{display:inline-flex;align-items:center;justify-content:center;width:2rem;height:2rem;padding:0;background:white;border-color:transparent}
 .icon-button:hover{border-color:#cbd5e1}.icon-button.danger{color:#b91c1c}
 .icon-button svg{width:1.1rem;height:1.1rem;pointer-events:none}
-.skill-review{margin-top:.8rem;padding:.8rem 1rem;border:1px solid #e2e8f0;border-radius:6px;background:#f8fafc}
-.skill-review h3{font-size:.9rem}.skill-review pre{font-size:.8rem}
-.skill-review>summary{font-size:.875rem;color:#475569;cursor:pointer}
+:is(.skill-review,.skill-current){margin-top:.8rem;padding:.8rem 1rem;border:1px solid #e2e8f0;border-radius:6px;background:#f8fafc}
+.skill-review h3{font-size:.9rem}:is(.skill-review,.skill-current) pre{font-size:.8rem}
+:is(.skill-review,.skill-current)>summary{font-size:.875rem;color:#475569;cursor:pointer}
 .form-panel{border:1px solid #e2e8f0;border-radius:6px;margin:.75rem 0;background:white}
 .form-panel>summary{padding:.85rem 1rem;cursor:pointer;font-size:.9rem;font-weight:600;color:#334155}
 .form-panel[open]>summary{border-bottom:1px solid #e2e8f0}
@@ -47,7 +47,6 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}code{overflow-wrap:anywhere}
 <p class="muted">Skill hooks run only in Pi. Other MCP clients can still load the instructions.</p>
 <p id="status" role="status" aria-live="polite"></p>
 <section id="workspace" hidden>
-<div id="skills"></div>
 <details class="form-panel" id="editor-panel"><summary>New skill</summary>
 <form id="editor">
 <label for="name">Name</label><input id="name" required placeholder="my-skill">
@@ -65,6 +64,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}code{overflow-wrap:anywhere}
 <label for="import-note">Note to agents</label><textarea id="import-note" rows="3" placeholder="Local setup or extra guidance (optional)"></textarea>
 <div class="form-actions"><button class="primary" id="stage-import">Import as draft</button></div></div></form></details>
 <details class="agent-access"><summary>Agent draft access</summary><p>Generate a temporary token when an agent asks to create or edit a skill draft. Give it to the agent to pass as draft_token in save_skill_draft. It cannot publish skills. A new token replaces the old one.</p><button id="generate-draft-token">Generate draft token</button><button id="revoke-draft-token">Revoke draft token</button><p id="draft-grant" hidden><code id="draft-secret"></code> · <span id="draft-expiry"></span></p></details>
+<div id="skills"></div>
 <details class="form-panel" id="install-panel" hidden><summary>Pi install recipe</summary>
 <form id="install-editor">
 <p>Pi runs this package locally with the user's permissions. Review the exact npm package, SHA-512 integrity, and optional executable and arguments.</p>
@@ -81,7 +81,13 @@ function clearGrant() {
   el('draft-secret').textContent = '';
   el('draft-grant').hidden = true;
 }
-function reset() {editing = null; el('editor').reset(); el('name').readOnly = false; el('editor-panel').querySelector('summary').textContent = 'New skill'; el('editor-panel').open = false;}
+function reset() {
+ editing = null;
+ const panel=el('editor-panel');
+ el('workspace').insertBefore(panel,el('import-panel'));
+ el('editor').reset(); el('name').readOnly=false;
+ panel.querySelector('summary').textContent='New skill'; panel.open=false;
+}
 function decode(file) {
   if (!file) return null;
   try {return new TextDecoder('utf-8', {fatal:true}).decode(Uint8Array.from(atob(file.data), c=>c.charCodeAt(0)));}
@@ -179,9 +185,27 @@ el('import').onsubmit=event=>{
   el('import').reset(); clearDiscovery(); el('import-panel').open=false;
  });
 };
+function appendValue(panel,label,value) {
+ panel.append(create('strong',label),create('pre',value ?? '(none)'));
+}
+function viewRevision(panel, snapshot) {
+ const {note,install,pi_hook,files}=snapshot;
+ if (note) appendValue(panel,'Note to agents',note);
+ if (install) {
+  appendValue(panel,'Pi install recipe',JSON.stringify(install.recipe,null,2));
+  appendValue(panel,'Recipe SHA-256',install.sha256);
+ }
+ if (pi_hook) appendValue(panel,'Pi hook · '+pi_hook.entry,pi_hook.sha256);
+ const main=pi_hook?.skill_path ?? 'SKILL.md';
+ for (const [path,file] of Object.entries(files)) {
+  const entry=create('details',''); entry.open=path===main;
+  entry.append(create('summary',path+(file.executable?' · executable':'')),create('pre',decode(file) ?? '(binary)'));
+  panel.append(entry);
+ }
+}
 function review(panel, current, draft) {
   const files = current?.files ?? {};
-  const line = (label, value) => panel.append(create('strong',label),create('pre',value ?? '(none)'));
+  const line = (label, value) => appendValue(panel,label,value);
   if (draft.pi_hook) line('Executable Pi extension — '+draft.pi_hook.entry,draft.pi_hook.sha256);
   if (draft.install || current?.install) {
     line('Published Pi install recipe',current?.install && JSON.stringify(current.install.recipe,null,2));
@@ -205,6 +229,8 @@ function review(panel, current, draft) {
 const icons = {
  edit:'M12 20h9 M16.5 3.5a2.12 2.12 0 0 1 3 3L9 17l-4 1 1-4Z',
  package:'M12 2 3 7v10l9 5 9-5V7z M3 7l9 5 9-5 M12 12v10 M7.5 4.5l9 5',
+ file:'M5 3h9l5 5v13H5z M14 3v5h5 M8 12h8 M8 16h8',
+ source:'M10 13a4 4 0 0 0 6 .4l4-4a4 4 0 0 0-5.6-5.6l-2 2 M14 11a4 4 0 0 0-6-.4l-4 4a4 4 0 0 0 5.6 5.6l2-2',
  review:'M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12 M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6',
  publish:'m5 12 4 4L19 6', reject:'m6 6 12 12 M6 18 18 6',
  enable:'m8 5 11 7-11 7Z', disable:'M8 5v14 M16 5v14',
@@ -212,16 +238,22 @@ const icons = {
  update:'M20 7v5h-5 M4 17v-5h5 M6 7a7 7 0 0 1 12-2l2 3 M4 16l2 3a7 7 0 0 0 12-2',
  remove:'M3 6h18 M9 6V3h6v3 M5 6l1 15h12l1-15 M10 10v7 M14 10v7'
 };
-function iconButton(action, label, icon, handler) {
- const b=create('button',''); b.type='button'; b.className='icon-button'+(action==='remove'?' danger':'');
- b.dataset.action=action; b.title=label; b.setAttribute('aria-label',label); b.onclick=handler;
+function iconControl(tag,action,label,icon) {
+ const b=create(tag,''); b.className='icon-button'+(action==='remove'?' danger':'');
+ b.dataset.action=action; b.title=label; b.setAttribute('aria-label',label);
  const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
  svg.setAttribute('viewBox','0 0 24 24'); svg.setAttribute('fill','none'); svg.setAttribute('stroke','currentColor');
  svg.setAttribute('stroke-width','1.7'); svg.setAttribute('stroke-linecap','round'); svg.setAttribute('stroke-linejoin','round'); svg.setAttribute('aria-hidden','true');
  const path=document.createElementNS('http://www.w3.org/2000/svg','path'); path.setAttribute('d',icons[icon]); svg.append(path); b.append(svg);
  return b;
 }
+function iconButton(action,label,icon,handler) {
+ const button=iconControl('button',action,label,icon);
+ button.type='button'; button.onclick=handler;
+ return button;
+}
 function render(skills) {
+ if (editing) reset();
  const installPanel=el('install-panel');
  installPanel.hidden=true;
  installPanel.open=false;
@@ -246,6 +278,22 @@ function render(skills) {
    if(d?.pi_hook) heading.insertBefore(create('span','Pi hooks · pending approval'),actions);
   card.append(heading,description);
   const button=(action,label,icon,handler)=>actions.append(iconButton(action,label,icon,handler));
+  const source=(p ?? d).source;
+  if (source?.repo && /^[a-f0-9]{40}$/i.test(source.commit)) {
+   const link=iconControl('a','source','View on GitHub','source');
+   const path=[source.owner,source.repo,'tree',source.commit,...(source.folder==='.'?[]:source.folder.split('/'))];
+   link.href='https://github.com/'+path.map(encodeURIComponent).join('/');
+   link.target='_blank'; link.rel='noopener noreferrer';
+   actions.append(link);
+  }
+  if (p) {
+   const panel=create('details',''); panel.className='skill-current';
+   panel.append(create('summary','Published revision '+revision)); card.append(panel);
+   button('view','View skill','file',()=>{panel.open=!panel.open;});
+   panel.addEventListener('toggle',()=>{
+    if (panel.open && panel.childElementCount===1) viewRevision(panel,p);
+   });
+  }
   if (!d?.source && !p?.source) {
   button('edit','Edit skill and note','edit',()=>{
    editing={base:d?.base_revision ?? revision,draft:draft_revision};
@@ -253,6 +301,7 @@ function render(skills) {
    el('editor-panel').querySelector('summary').textContent='Edit '+name;
     const current=d ?? p;
     el('content').value=decode(current.files[current.pi_hook?.skill_path ?? 'SKILL.md']) ?? ''; el('note').value=current.note ?? '';
+   card.append(el('editor-panel'));
    el('editor-panel').open=true; el('content').focus();
   });
   button('edit-install','Edit Pi install recipe','package',()=>{
