@@ -497,8 +497,9 @@ The Pi extension activates approved hooks during that same tool call. Set
 `"loadSkills": "using-superpowers,ponytail,i-have-adhd"` in the global
 `~/.pi/agent/aiproxy.json` to load enabled skills before the first prompt; this
 includes the `skills` backend automatically. Hook code can come only from the
-explicit global `baseUrl` (HTTPS or loopback HTTP) and runs with Pi's
-permissions. A project cannot grant trust or set the startup list. Hooks
+explicit global `baseUrl` (HTTPS or HTTP) and runs with Pi's permissions.
+Prefer HTTPS; plain HTTP cannot protect your token, hooks, or install recipes
+from interception or tampering. A project cannot grant trust or set the startup list. Hooks
 activate once per skill per session; begin a new session to use an updated
 hook or stop one already loaded. There is no separate MCP connection for hooks.
 

@@ -98,8 +98,10 @@ and run `npm ci --omit=dev` next to the extension.
 
 **Shared Pi hooks:** Use `skills__load_skill({name})` for on-demand activation
 or `loadSkills` for session startup. Only code approved in **aiproxy → Skills**
-from the explicit global `baseUrl` (HTTPS or loopback HTTP) runs. This grants
-that proxy code execution with Pi's permissions. Project URL overrides do not
+from the explicit global `baseUrl` (HTTPS or HTTP) runs. This grants that proxy
+code execution with Pi's permissions. Prefer HTTPS: plain HTTP exposes the token
+and lets anyone who can tamper with the connection replace hooks or install
+recipes. Use HTTP only on a trusted connection. Project URL overrides do not
 grant trust; startup loading is skipped if the override points to a different
 origin. A given revision initializes once per session, even if startup and a
 tool call both load it. Start a new Pi session to use an updated hook.

@@ -19,7 +19,7 @@ export function skillOrigin(raw: string | undefined): string | undefined {
     if (!raw) return;
     const url = new URL(raw);
     if (url.username || url.password || url.search || url.hash) return;
-    if (url.protocol === "https:" || (url.protocol === "http:" && ["127.0.0.1", "[::1]", "localhost"].includes(url.hostname))) return url.origin;
+    if (url.protocol === "https:" || url.protocol === "http:") return url.origin;
   } catch { /* Invalid origins never grant code trust. */ }
 }
 

@@ -26,7 +26,7 @@ it("serializes real npm installs, skips lifecycle scripts, repairs corruption, a
     const badTarball = vi.fn(async () => Buffer.from("not the approved tarball"));
     await expect(ensureSkillInstall("https://proxy.test", "invalid-integrity", approved(recipe), confirm,
       AbortSignal.timeout(10_000), {root: join(root, "installs"), fetchTarball: badTarball})).rejects.toThrow("integrity mismatch");
-    const run = (args: string[] = [], consent = confirm) => ensureSkillInstall("https://proxy.test", "fixture", approved({...recipe, mcp:{...recipe.mcp,args}}), consent, AbortSignal.timeout(20_000), { root: join(root, "installs"), fetchTarball });
+    const run = (args: string[] = [], consent = confirm) => ensureSkillInstall("http://host.containers.internal:9999", "fixture", approved({...recipe, mcp:{...recipe.mcp,args}}), consent, AbortSignal.timeout(20_000), { root: join(root, "installs"), fetchTarball });
     const [first, second] = await Promise.all([run(), run()]);
     expect(first).toEqual(second);
     expect(fetchTarball).toHaveBeenCalledTimes(1);

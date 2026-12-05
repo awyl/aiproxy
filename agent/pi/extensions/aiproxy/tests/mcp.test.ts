@@ -204,14 +204,18 @@ it("adds MCP instructions without freezing the structured prompt before another 
   expect(event.systemPromptOptions.sections).toEqual({other:"Another extension",aiproxy_mcp:"MCP instructions"});
 });
 
-it("installs first, suppresses duplicate loads, and does not expose install metadata in the public tool", async () => {
+it.each(["https://proxy.test", "http://host.containers.internal:9999"])(
+ "installs first and keeps install metadata private from %s", async (origin) => {
   const pi = stubPi(), notify = vi.fn();
   const client = stubClient([{name:"skills__load_skill",inputSchema:{properties:{include_install:{},include_pi_hook:{}}}}]);
   const callTool = vi.spyOn(client,"callTool").mockImplementation(async ({arguments:args}) => ({
     content:[{type:"text",text:JSON.stringify({name:args!.name,revision:1,content:"instructions for " + args!.name,install:{recipe:"not an approved recipe"}})}],
   }));
-  await registerMcpTools(pi as never, {base:"https://proxy.test/v1",apiKey:"",trustedSkillOrigin:"https://proxy.test",
-    ...{installSkills:["fixture"],trustedInstallBase:"https://proxy.test/v1"},loadSkills:["plain","fixture"]}, async () => client);
+  await registerMcpTools(pi as never, {base:origin+"/v1",apiKey:"",trustedSkillOrigin:origin,
+    installSkills:["fixture"],trustedInstallBase:origin+"/v1",loadSkills:["plain","fixture"]}, async (_url,_headers,strict) => {
+      expect(strict).toBe(true);
+      return client;
+    });
   const handler = (name:string) => pi.on.mock.calls.find(([event]) => event === name)?.[1];
   const ctx={hasUI:true,ui:{notify}};
   await handler("session_start")({type:"session_start",reason:"startup"},ctx);
@@ -227,13 +231,14 @@ it("installs first, suppresses duplicate loads, and does not expose install meta
   expect(JSON.parse(out.content[0].text)).toEqual({name:"fixture",revision:1,content:"instructions for fixture"});
 });
 
-it("does not request an install from a project URL even at the same origin", async () => {
+it.each(["https://proxy.test", "http://host.containers.internal:9999"])(
+ "does not request an install from a different project URL at %s", async (origin) => {
   const pi = stubPi();
   const client = stubClient([{ name: "skills__load_skill", inputSchema: { properties: { include_install: {} } } }]);
   const call = vi.spyOn(client, "callTool");
   await registerMcpTools(pi as never, {
-    base: "https://proxy.test/project/v1", apiKey: "", mcpServers: "skills",
-    trustedSkillOrigin: "https://proxy.test", trustedInstallBase: "https://proxy.test/v1",
+    base: origin+"/project/v1", apiKey: "", mcpServers: "skills",
+    trustedSkillOrigin: origin, trustedInstallBase: origin+"/v1",
     installSkills: ["fixture"], loadSkills: ["fixture"],
   }, async () => client);
   expect(pi.on.mock.calls.some(([name]) => name === "session_start")).toBe(false);
