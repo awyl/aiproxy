@@ -906,6 +906,7 @@ async fn pi_hooks_are_opt_in_and_bound_to_the_enabled_published_snapshot() {
         tracks_default: true,
         commit: "a".repeat(40),
         pi_entry: Some(entry.into()),
+        server_manifest: None,
     };
     let make_files = |body: &str, code: &str| {
         [
@@ -922,28 +923,22 @@ async fn pi_hooks_are_opt_in_and_bound_to_the_enabled_published_snapshot() {
         .into_iter()
         .collect()
     };
+    let recipe: aiproxy::skills::InstallRecipe = serde_json::from_value(json!({
+        "package":"fixture","version":"1.0.0","integrity":format!("sha512-{}==", "A".repeat(86))
+    }))
+    .unwrap();
     let staged = store
-        .stage_import(
+        .stage_import_with_recipe(
             name,
             make_files("old instructions", "export default () => 1"),
             source.clone(),
             None,
             None,
+            Some(recipe.clone().approve().unwrap()),
         )
         .unwrap();
     let draft = staged.skills[name].draft.as_ref().unwrap();
     let hash = draft.pi_hook.as_ref().unwrap().sha256.clone();
-    let recipe = json!({"package":"fixture","version":"1.0.0","integrity":format!("sha512-{}==", "A".repeat(86))});
-    let staged = store
-        .apply(
-            name,
-            serde_json::from_value(json!({
-                "action":"set_install_draft", "expected_draft_revision":draft.id, "recipe":recipe,
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-    let draft = staged.skills[name].draft.as_ref().unwrap();
     let install_hash = draft.install.as_ref().unwrap().sha256.clone();
     for (hook_sha256, install_sha256) in [
         (None, Some(install_hash.clone())),

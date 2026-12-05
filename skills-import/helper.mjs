@@ -4,7 +4,7 @@ import { mkdtemp, readdir, lstat, readFile, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveSource, installSkills } from 'skills';
-import { piEntries, copyPiSkill as copyPiBundle } from './pi-bundle.mjs';
+import { fileAt, piEntries, copyPiSkill as copyPiBundle } from './pi-bundle.mjs';
 export { piEntries };
 export const copyPiSkill = (root, dir, name, entry) => copyPiBundle(root, dir, name, entry, collect);
 
@@ -25,6 +25,8 @@ export function validateRequest(input) {
   } else if (input.action === 'update') {
     if (!folder(input.path) || !skillName(input.name) || (input.ref != null && (typeof input.ref !== 'string' || input.ref.length > 256 || !input.ref.split('/').every(slug)))) throw new Error('Invalid saved skill source.');
   } else if (input.action !== 'discover') throw new Error('Unknown importer action.');
+  if (input.server != null && typeof input.server !== 'boolean') throw new Error('Invalid server import mode.');
+  if (input.server && input.pi_entry != null) throw new Error('Choose either a server manifest or a Pi extension.');
   if (input.pi_entry != null && (!folder(input.pi_entry) || input.pi_entry === '.')) throw new Error('Invalid Pi extension selection.');
   return result;
 }
@@ -84,10 +86,83 @@ async function remoteCommit(url, ref) {
   return preferred[0];
 }
 
+const npm = 'https://registry.npmjs.org';
+const exactVersion = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)*)?(\+[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)*)?$/;
+const packageName = /^(@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/;
+const binName = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+
+async function npmRelease(pkg, fetchRelease) {
+  const url = npm+'/'+encodeURIComponent(pkg.identifier)+'/'+encodeURIComponent(pkg.version);
+  const response = await fetchRelease(url,{redirect:'error',signal:AbortSignal.timeout(8000)});
+  if (!response.ok || !response.body) throw new Error('npm release metadata is unavailable');
+  const decoder = new TextDecoder('utf-8',{fatal:true});
+  let size=0, json='';
+  const reader=response.body.getReader();
+  try {
+    for (;;) {
+      const {value,done}=await reader.read();
+      if (done) break;
+      size+=value.length;
+      if (size>512*1024) throw new Error('npm release metadata is too large');
+      json+=decoder.decode(value,{stream:true});
+    }
+    json+=decoder.decode();
+  } finally { await reader.cancel(); }
+  const release=JSON.parse(json), base=pkg.identifier.split('/').at(-1);
+  const integrity=release.dist?.integrity;
+  if (release.name!==pkg.identifier || release.version!==pkg.version ||
+      typeof integrity!=='string' || !/^sha512-[A-Za-z0-9+/]{85}[AQgw]==$/.test(integrity)) {
+    throw new Error('npm release does not provide matching SHA-512 integrity');
+  }
+  const bins = typeof release.bin==='string' ? {[base]:release.bin} : release.bin;
+  const entries=Object.entries(bins ?? {});
+  if (!entries.length || entries.some(([name,path])=>!binName.test(name) || typeof path!=='string' || !path) ||
+      new Set(entries.map(([,path])=>path)).size!==1) throw new Error('npm release does not declare one unambiguous executable');
+  const bin=entries.find(([name])=>name===base)?.[0] ?? entries[0][0];
+  return {package:pkg.identifier,version:pkg.version,integrity,mcp:{bin,args:(pkg.packageArguments ?? []).map(arg=>arg.value)}};
+}
+
+export async function serverImport(root, skills, fetchRelease=fetch) {
+  try {
+    const file=await fileAt(root,'server.json');
+    if (!file) return {};
+    const manifest=JSON.parse(file.bytes.toString('utf8'));
+    const name=typeof manifest.name==='string' && manifest.name.split('/').at(-1);
+    if (!skillName(name)) throw new Error('invalid server name');
+    const packages=(Array.isArray(manifest.packages) ? manifest.packages : []).filter(p=>
+      p?.registryType==='npm' && (p.registryBaseUrl===undefined || p.registryBaseUrl===npm) &&
+      p.transport?.type==='stdio' && (p.runtimeHint===undefined || p.runtimeHint==='npx') &&
+      typeof p.identifier==='string' && p.identifier.length<=214 && packageName.test(p.identifier) &&
+      typeof p.version==='string' && p.version.length<=128 && exactVersion.test(p.version) &&
+      [p.runtimeArguments,p.environmentVariables].every(v=>v===undefined || (Array.isArray(v) && !v.length)) &&
+      (p.packageArguments===undefined || (Array.isArray(p.packageArguments) && p.packageArguments.length<=32 &&
+        p.packageArguments.every(a=>a?.type==='positional' && typeof a.value==='string' && !/[{}\x00-\x1f\x7f-\x9f]/.test(a.value) &&
+          Buffer.byteLength(a.value)<=1024 && !a.variables && !a.isRepeated))));
+    if (packages.length!==1) throw new Error('expected one supported pinned npm/stdio package');
+    let skill=skills.find(s=>s.name===name && s.path==='skills/'+name);
+    if (!skill) {
+      for (const path of ['.cursor-plugin/plugin.json','.claude-plugin/plugin.json']) {
+        const plugin=await fileAt(root,path);
+        if (!plugin) continue;
+        const declaration=JSON.parse(plugin.bytes.toString('utf8'));
+        const directory=typeof declaration.skills==='string' && declaration.skills.replace(/^\.\//,'').replace(/\/$/,'');
+        if (declaration.name!==name || !folder(directory) || directory==='.') continue;
+        const advertised=skills.filter(s=>s.path.startsWith(directory+'/'));
+        if (advertised.length===1) {skill=advertised[0]; break;}
+      }
+    }
+    skill ??= skills.length===1 ? skills[0] : undefined;
+    const recipe=await npmRelease(packages[0],fetchRelease);
+    return {server:{name:skill?.name ?? name,path:skill?.path,recipe}};
+  } catch (error) {
+    return {server_warning:'Could not use server.json: '+error.message.slice(0,240)};
+  }
+}
+
 export async function run(input) {
   input = validateRequest(input);
   const commit = input.action === 'import' ? input.commit : await remoteCommit(input.url,input.ref);
-  if (input.action === 'discover' || input.pi_entry) {
+  if (input.action === 'discover' || input.pi_entry || input.server || (input.action==='update' && input.server==null)) {
     // The skills SDK does not expose the checkout path. Resolve skills against a single pinned tree
     // so package discovery and the selected Markdown/code cannot come from different revisions.
     const root = await mkdtemp(join(process.cwd(),'repo-'));
@@ -97,19 +172,35 @@ export async function run(input) {
       await git('fetch','--quiet','--depth','1','--no-tags',input.url,commit);
       await git('checkout','--quiet','--detach','FETCH_HEAD');
       if ((await git('rev-parse','HEAD')).stdout.trim() !== commit) throw new Error('Repository commit did not match the requested snapshot.');
-      if (input.action === 'discover') {
-        const discovered = await resolveSource(root,{fullDepth:true});
-        try {
-          const skills = choices(discovered.skills);
-          if (!skills.length || skills.length > 256) throw new Error('Repository contains no supported skills, or too many skills.');
-          for (const skill of skills) {
+      const discovered = await resolveSource(root,{fullDepth:true});
+      try {
+        const skills = choices(discovered.skills);
+        if (skills.length > 256) throw new Error('Repository contains too many skills.');
+        const metadata = input.server===false ? {} : await serverImport(root,skills);
+        const {server,server_warning} = metadata;
+        if (input.action === 'discover') {
+          if (!skills.length && !server && !server_warning) throw new Error('Repository contains no supported skills.');
+          if (!server) for (const skill of skills) {
             const entries = await piEntries(root,skill.path);
             if (entries.length) skill.pi_entries = entries;
           }
-          return {commit,skills};
-        } finally {await discovered.dispose();}
-      }
-      return {...await copyPiSkill(root,input.path,input.name,input.pi_entry),commit};
+          return {commit,skills,...metadata};
+        }
+        if (input.server && (!server || server.name!==input.name || (server.path ?? '.')!==input.path)) {
+          throw new Error(server_warning ?? 'Server manifest selection changed; look up the repository again.');
+        }
+        const matched = input.server || (server?.name===input.name && server.path && !input.pi_entry);
+        if (input.server && !server.path) {
+          const skill='---\nname: '+input.name+'\ndescription: Local MCP server from '+server.recipe.package+'\n---\n\nUse the local MCP tools for '+input.name+'.\n';
+          return {name:input.name,files:{'SKILL.md':{data:Buffer.from(skill).toString('base64'),executable:false}},commit,recipe:server.recipe};
+        }
+        if (input.pi_entry) return {...await copyPiSkill(root,input.path,input.name,input.pi_entry),commit};
+        if (!skills.some(s=>s.path===input.path && s.name===input.name)) throw new Error('Selected skill was not found at the chosen folder.');
+        const selected=await resolveSource(join(root,input.path));
+        try {
+          return {...await materialize(selected,input.name,process.cwd()),commit,...(matched && {recipe:server.recipe})};
+        } finally {await selected.dispose();}
+      } finally {await discovered.dispose();}
     } finally {await rm(root,{recursive:true,force:true});}
   }
   const url = input.path === '.' ? input.url : input.url+'/tree/'+commit+'/'+input.path;

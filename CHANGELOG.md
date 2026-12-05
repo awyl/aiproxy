@@ -4,6 +4,12 @@ All notable changes to aiproxy will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.7.1] - 2026-12-05
+
+### Changed
+- GitHub skill import previews a pinned Pi install recipe from supported `server.json` files. Update checks stage recipe-only changes for review.
+- GitHub-imported skills are read-only locally. Skill cards flag updates pending approval; local skills have a distinct package icon and an inline recipe editor.
+
 ## [0.7.0] - 2026-12-03
 
 ### Added

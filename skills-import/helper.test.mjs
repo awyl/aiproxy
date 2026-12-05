@@ -7,6 +7,56 @@ import { resolveSource } from 'skills';
 import { choices, materialize, validateRequest, run } from './helper.mjs';
 
 const commit = 'a'.repeat(40);
+test('reads the published npm/stdio recipe without running it and chooses only advertised instructions', async () => {
+  const {serverImport} = await import('./helper.mjs');
+  const dir = await mkdtemp(join(tmpdir(),'aiproxy-server-'));
+  const integrity = 'sha512-'+Buffer.alloc(64).toString('base64');
+  const pkg = {registryType:'npm',registryBaseUrl:'https://registry.npmjs.org',identifier:'rea-agents',
+    version:'7.0.0',runtimeHint:'npx',transport:{type:'stdio'},packageArguments:[{type:'positional',value:'mcp'}]};
+  const write = value => writeFile(join(dir,'server.json'),JSON.stringify({name:'io.github.morluto/rea',packages:value}));
+  const choices = [{name:'unrelated',path:'.agents/skills/unrelated'}, {name:'reverse-engineer-anything',path:'.cursor-plugin/skills/reverse-engineer-anything'}];
+  const registry = async (url, options) => {
+    assert.equal(String(url),'https://registry.npmjs.org/rea-agents/7.0.0');
+    assert.equal(options.redirect,'error');
+    return Response.json({name:pkg.identifier,version:pkg.version,dist:{integrity},
+      bin:{rea:'scripts/rea.mjs','rea-agents':'scripts/rea.mjs'}});
+  };
+  try {
+    assert.deepEqual(await serverImport(dir,choices,registry),{});
+    await mkdir(join(dir,'.cursor-plugin'));
+    await writeFile(join(dir,'.cursor-plugin','plugin.json'),JSON.stringify({name:'rea',skills:'.cursor-plugin/skills'}));
+    await write([pkg]);
+    assert.deepEqual((await serverImport(dir,choices,registry)).server,
+      {name:'reverse-engineer-anything',path:choices[1].path,
+       recipe:{package:pkg.identifier,version:pkg.version,integrity,mcp:{bin:'rea-agents',args:['mcp']}}});
+    for (const packages of [[{...pkg,transport:{type:'sse'}}],[{...pkg,registryBaseUrl:'https://elsewhere.test'}],[pkg,pkg],
+      [{...pkg,packageArguments:[{type:'positional',value:'{secret}'}]}]]) {
+      await write(packages);
+      assert.match((await serverImport(dir,choices,() => assert.fail('registry lookup'))).server_warning,/server.json/);
+    }
+    await write([pkg]);
+    assert.match((await serverImport(dir,choices,async () => new Response(null,{status:404}))).server_warning,/server.json/);
+    const differentBins=async () => Response.json({name:pkg.identifier,version:pkg.version,dist:{integrity},bin:{rea:'one',other:'two'}});
+    assert.match((await serverImport(dir,choices,differentBins)).server_warning,/server.json/);
+    await rm(join(dir,'server.json'));
+    await symlink('/etc/passwd',join(dir,'server.json'));
+    assert.match((await serverImport(dir,choices,() => assert.fail('registry lookup'))).server_warning,/server.json/);
+  } finally { await rm(dir,{recursive:true,force:true}); }
+});
+
+test('prefers the canonical matching skill and supports an npm package with a single executable', async () => {
+  const {serverImport} = await import('./helper.mjs');
+  const dir=await mkdtemp(join(tmpdir(),'aiproxy-server-'));
+  try {
+    const name='rust-anything', version='5.1.1';
+    await writeFile(join(dir,'server.json'),JSON.stringify({name:'io.github.owner/'+name,
+      packages:[{registryType:'npm',identifier:name,version,transport:{type:'stdio'}}]}));
+    const registry=async () => Response.json({name,version,dist:{integrity:'sha512-'+Buffer.alloc(64).toString('base64')},bin:{[name]:'bin.js'}});
+    const canonical={name,path:'skills/'+name};
+    assert.equal((await serverImport(dir,[{name,path:'plugin/skills/'+name},canonical],registry)).server.path,canonical.path);
+    assert.equal((await serverImport(dir,[],registry)).server.path,undefined);
+  } finally { await rm(dir,{recursive:true,force:true}); }
+});
 test('reject unsafe sources and selections before fetching', () => {
   for (const url of ['file:///etc', '/tmp/repo', 'https://user:secret@github.com/a/b', 'http://github.com/a/b', 'https://evil.test/a/b', 'https://github.com/a/b/tree/main/skill']) {
     assert.throws(() => validateRequest({action:'discover', url}));

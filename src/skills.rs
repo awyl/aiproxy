@@ -1,4 +1,5 @@
-use crate::skill_install::{ApprovedInstall, InstallRecipe};
+use crate::skill_install::ApprovedInstall;
+pub use crate::skill_install::InstallRecipe;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -56,6 +57,8 @@ pub struct Source {
     pub commit: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pi_entry: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_manifest: Option<bool>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Metadata {
@@ -376,12 +379,17 @@ impl SkillsStore {
                 } => {
                     check(base_revision, published)?;
                     check(expected_draft_revision, draft)?;
-                    let mut next = skill
+                    let current = skill
                         .draft
                         .as_ref()
                         .or(skill.published.as_ref())
-                        .ok_or(SkillsError::Unavailable)?
-                        .clone();
+                        .ok_or(SkillsError::Unavailable)?;
+                    if current.source.is_some() {
+                        return Err(invalid(
+                            "GitHub-imported skills are read-only; check for an upstream update",
+                        ));
+                    }
+                    let mut next = current.clone();
                     if draft.is_some() {
                         check(base_revision, next.base_revision)?;
                     }
@@ -474,12 +482,30 @@ impl SkillsStore {
         base: Option<u64>,
         note: Option<String>,
     ) -> Result<AdminSnapshot, SkillsError> {
+        self.stage_import_with_recipe(name, files, source, base, note, None)
+    }
+
+    pub fn stage_import_with_recipe(
+        &self,
+        name: &str,
+        files: Files,
+        source: Source,
+        base: Option<u64>,
+        note: Option<String>,
+        install: Option<ApprovedInstall>,
+    ) -> Result<AdminSnapshot, SkillsError> {
+        if let Some(install) = &install
+            && install.recipe.validated_digest()? != install.sha256
+        {
+            return Err(invalid("invalid install recipe digest"));
+        }
         self.change(name, |state| {
             let id = state.next_id;
             let skill = draft_target(state, name, base, None)?;
             let note = note.or_else(|| skill.published.as_ref().and_then(|p| p.note.clone()));
             let mut next = snapshot(name, id, base, files, note, Some(source))?;
-            next.install = skill.published.as_ref().and_then(|p| p.install.clone());
+            next.install =
+                install.or_else(|| skill.published.as_ref().and_then(|p| p.install.clone()));
             skill.draft = Some(next);
             Ok(())
         })
@@ -562,6 +588,11 @@ fn stage_text(
     let id = state.next_id;
     let skill = draft_target(state, name, base, draft)?;
     let existing = skill.draft.as_ref().or(skill.published.as_ref());
+    if existing.is_some_and(|p| p.source.is_some()) {
+        return Err(invalid(
+            "GitHub-imported skills are read-only; check for an upstream update",
+        ));
+    }
     let mut files = existing.map(|p| p.files.clone()).unwrap_or_default();
     let skill_path = existing.map_or("SKILL.md", Snapshot::skill_path);
     if files
@@ -577,9 +608,8 @@ fn stage_text(
             SkillFile::new(content.as_bytes(), executable, None),
         );
     }
-    let source = existing.and_then(|p| p.source.clone());
     let note = note.unwrap_or_else(|| existing.and_then(|p| p.note.clone()));
-    let mut next = snapshot(name, id, base, files, note, source)?;
+    let mut next = snapshot(name, id, base, files, note, None)?;
     next.install = existing.and_then(|p| p.install.clone());
     skill.draft = Some(next);
     Ok(())
