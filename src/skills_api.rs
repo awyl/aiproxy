@@ -92,6 +92,7 @@ struct ImportRequest {
     name: String,
     note: Option<String>,
     pi_entry: Option<String>,
+    server: Option<bool>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -117,7 +118,14 @@ async fn stage(
     note: Option<String>,
 ) -> Result<Json<AdminSnapshot>, ApiError> {
     let result = tokio::task::spawn_blocking(move || {
-        store.stage_import(&imported.name, imported.files, imported.source, base, note)
+        store.stage_import_with_recipe(
+            &imported.name,
+            imported.files,
+            imported.source,
+            base,
+            note,
+            imported.install,
+        )
     })
     .await
     .map_err(|_| {
@@ -145,7 +153,14 @@ async fn import(
     Json(req): Json<ImportRequest>,
 ) -> Result<Json<AdminSnapshot>, ApiError> {
     let imported = github
-        .import(&req.url, &req.commit, &req.path, &req.name, req.pi_entry)
+        .import(
+            &req.url,
+            &req.commit,
+            &req.path,
+            &req.name,
+            req.pi_entry,
+            req.server,
+        )
         .await?;
     stage(store, imported, None, req.note).await
 }
@@ -175,7 +190,11 @@ async fn check_update(
     if name != imported.name {
         return Err(ImportError::Invalid("upstream changed the skill name").into());
     }
-    if published.files.len() == imported.files.len()
+    if imported
+        .install
+        .as_ref()
+        .is_none_or(|install| published.install.as_ref() == Some(install))
+        && published.files.len() == imported.files.len()
         && imported.files.iter().all(|(path, file)| {
             published
                 .files

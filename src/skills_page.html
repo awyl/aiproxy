@@ -22,6 +22,7 @@ button:disabled{opacity:.5;cursor:default}
 .skill-description{margin:.35rem 0 0;font-size:.875rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .skill-state{flex-shrink:0;font-size:.75rem;padding:.15rem .45rem;border-radius:4px;background:#f1f5f9;color:#64748b}
 .skill-state.enabled{background:#ecfdf5;color:#047857}
+.skill-state.pending{background:#fef3c7;color:#92400e}
 .skill-actions{margin-left:auto;display:flex;gap:.3rem;flex-shrink:0}
 .icon-button{display:inline-flex;align-items:center;justify-content:center;width:2rem;height:2rem;padding:0;background:white;border-color:transparent}
 .icon-button:hover{border-color:#cbd5e1}.icon-button.danger{color:#b91c1c}
@@ -56,12 +57,13 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}code{overflow-wrap:anywhere}
 <details class="form-panel" id="import-panel"><summary>Import skill</summary>
 <form id="import"><label for="folder">Repository URL</label><input id="folder" type="url" required placeholder="https://github.com/owner/repo">
 <div class="form-actions"><button type="button" id="find-skills">Find skills</button></div>
-  <p class="setup-reminder" id="hooks-reminder">Declared Pi extensions can be imported for code review. Stage local npm dependencies separately for Pi using Edit Pi install recipe.</p>
-<div id="import-selection" hidden><label for="skill-choice">Skill</label><select id="skill-choice" required></select>
-<p class="skill-description" id="skill-description"></p>
+  <p class="setup-reminder" id="hooks-reminder">Declared local npm dependencies and Pi extensions can be imported for Pi after review.</p>
+<div id="import-selection" hidden><p id="server-warning" class="setup-reminder" hidden></p><pre id="server-preview" hidden></pre>
+<div id="skill-picker"><label for="skill-choice">Skill</label><select id="skill-choice" required></select>
+<p class="skill-description" id="skill-description"></p></div>
 <div id="pi-entry-row" hidden><label for="pi-entry">Pi extension</label><select id="pi-entry"></select></div>
 <label for="import-note">Note to agents</label><textarea id="import-note" rows="3" placeholder="Local setup or extra guidance (optional)"></textarea>
-<div class="form-actions"><button class="primary">Import as draft</button></div></div></form></details>
+<div class="form-actions"><button class="primary" id="stage-import">Import as draft</button></div></div></form></details>
 <details class="agent-access"><summary>Agent draft access</summary><p>Generate a temporary token when an agent asks to create or edit a skill draft. Give it to the agent to pass as draft_token in save_skill_draft. It cannot publish skills. A new token replaces the old one.</p><button id="generate-draft-token">Generate draft token</button><button id="revoke-draft-token">Revoke draft token</button><p id="draft-grant" hidden><code id="draft-secret"></code> · <span id="draft-expiry"></span></p></details>
 <details class="form-panel" id="install-panel" hidden><summary>Pi install recipe</summary>
 <form id="install-editor">
@@ -140,11 +142,20 @@ el('find-skills').onclick=()=>{
  discovery=null; el('import-selection').hidden=true;
  request('/api/skills/discover',{url},'Choose a skill to import.',result=>{
   if (generation!==searchGeneration || el('folder').value.trim()!==url) return 'Repository changed. Click Find skills again.';
-  discovery={url,commit:result.commit,skills:result.skills};
+  const {skills,server,server_warning}=result;
+  discovery={url,commit:result.commit,skills,server};
   const picker=el('skill-choice'); picker.replaceChildren();
+  picker.disabled=Boolean(server);
+  el('skill-picker').hidden=Boolean(server) || !skills.length;
+  el('stage-import').disabled=!server && !skills.length;
+  el('server-preview').hidden=!server;
+  el('server-preview').textContent=server ? server.name+' · '+(server.path ?? 'No upstream instructions selected')+'\n'+JSON.stringify(server.recipe,null,2) : '';
+  el('server-warning').hidden=!server_warning;
+  el('server-warning').textContent=server_warning ? server_warning+(skills.length?' · You can still import instructions only.':'') : '';
   const placeholder=create('option','Choose a skill'); placeholder.value=''; picker.append(placeholder);
   result.skills.forEach((skill,index)=>{const option=create('option',skill.name+' — '+skill.path); option.value=String(index); picker.append(option);});
   picker.onchange(); el('import-selection').hidden=false;
+  return server ? 'Review the Pi install recipe before staging.' : skills.length ? 'Choose a skill to import.' : 'No skill instructions found.';
  });
 };
 el('skill-choice').onchange=()=>{
@@ -157,13 +168,14 @@ el('skill-choice').onchange=()=>{
 };
 el('import').onsubmit=event=>{
  event.preventDefault();
- const choice=el('skill-choice').value, selected=choice!=='' && discovery?.skills[choice];
+ const server=discovery?.server;
+ const choice=el('skill-choice').value, selected=server || (choice!=='' && discovery?.skills[choice]);
  if (!selected || discovery.url!==el('folder').value.trim()) {
   el('status').textContent='Click Find skills and choose a skill first.'; return;
  }
-  const pi_entry=el('pi-entry').value;
+  const pi_entry=server ? '' : el('pi-entry').value;
   if(selected.pi_entries?.length && !pi_entry){el('status').textContent='Choose a Pi extension first.';return;}
- request('/api/skills/import',{url:discovery.url,commit:discovery.commit,path:selected.path,name:selected.name,note:el('import-note').value || null,...(pi_entry ? {pi_entry} : {})},'Import staged for review.',()=>{
+ request('/api/skills/import',{url:discovery.url,commit:discovery.commit,path:selected.path ?? '.',name:selected.name,server:Boolean(server),note:el('import-note').value || null,...(pi_entry ? {pi_entry} : {})},'Import staged for review.',()=>{
   el('import').reset(); clearDiscovery(); el('import-panel').open=false;
  });
 };
@@ -192,6 +204,7 @@ function review(panel, current, draft) {
 // Fixed SVG paths keep row actions consistent without an icon dependency.
 const icons = {
  edit:'M12 20h9 M16.5 3.5a2.12 2.12 0 0 1 3 3L9 17l-4 1 1-4Z',
+ package:'M12 2 3 7v10l9 5 9-5V7z M3 7l9 5 9-5 M12 12v10 M7.5 4.5l9 5',
  review:'M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12 M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6',
  publish:'m5 12 4 4L19 6', reject:'m6 6 12 12 M6 18 18 6',
  enable:'m8 5 11 7-11 7Z', disable:'M8 5v14 M16 5v14',
@@ -209,6 +222,11 @@ function iconButton(action, label, icon, handler) {
  return b;
 }
 function render(skills) {
+ const installPanel=el('install-panel');
+ installPanel.hidden=true;
+ installPanel.open=false;
+ installEditing=null;
+ el('workspace').append(installPanel);
  el('workspace').hidden=false;
  el('skills').replaceChildren();
  if (!Object.keys(skills).length) {const empty=create('p','No skills yet. Create one or import from GitHub below.'); empty.className='empty'; el('skills').append(empty);}
@@ -219,11 +237,16 @@ function render(skills) {
   const title=create('h2',name); title.className='skill-name';
   const state=create('span',p ? (skill.enabled?'Enabled':'Disabled') : 'Not published'); state.className='skill-state'+(p && skill.enabled?' enabled':'');
   const actions=create('div',''); actions.className='skill-actions'; heading.append(title,state,actions);
+  if (p && d?.source && d.base_revision === p.id) {
+   const pending=create('span','Update pending approval'); pending.className='skill-state pending';
+   heading.insertBefore(pending,actions);
+  }
   const description=create('p',(p ?? d).metadata?.description ?? ''); description.className='skill-description'; description.title=description.textContent;
    if(p?.pi_hook) heading.insertBefore(create('span','Pi hooks · approved'),actions);
    if(d?.pi_hook) heading.insertBefore(create('span','Pi hooks · pending approval'),actions);
   card.append(heading,description);
   const button=(action,label,icon,handler)=>actions.append(iconButton(action,label,icon,handler));
+  if (!d?.source && !p?.source) {
   button('edit','Edit skill and note','edit',()=>{
    editing={base:d?.base_revision ?? revision,draft:draft_revision};
    el('name').value=name; el('name').readOnly=true;
@@ -232,14 +255,16 @@ function render(skills) {
     el('content').value=decode(current.files[current.pi_hook?.skill_path ?? 'SKILL.md']) ?? ''; el('note').value=current.note ?? '';
    el('editor-panel').open=true; el('content').focus();
   });
-  button('edit-install','Edit Pi install recipe','edit',()=>{
+  button('edit-install','Edit Pi install recipe','package',()=>{
    installEditing={name,base_revision:d?.base_revision ?? revision,expected_draft_revision:draft_revision};
    const install=(d ?? p).install;
    el('install-recipe').value=install ? JSON.stringify(install.recipe,null,2) : '';
-   el('install-panel').hidden=false;
-   el('install-panel').open=true;
+   card.append(installPanel);
+   installPanel.hidden=false;
+   installPanel.open=true;
    el('install-recipe').focus();
   });
+  }
   if (d) {
    const panel=create('details',''); panel.className='skill-review'; panel.append(create('summary','Review draft · revision '+draft_revision));
    let reviewed=false;

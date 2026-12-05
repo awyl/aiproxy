@@ -64,6 +64,68 @@ fn enable(store: &SkillsStore, revision: u64) {
 }
 
 #[test]
+fn github_imports_reject_local_text_and_recipe_edits() {
+    use aiproxy::skills::{SkillFile, Source};
+    let dir = tempfile::tempdir().unwrap();
+    let store = SkillsStore::open(dir.path().join("state.json")).unwrap();
+    let source: Source = serde_json::from_value(serde_json::json!({
+        "owner":"owner", "repo":"repo", "folder":"skill", "tracks_default":true, "commit":"a".repeat(40)
+    })).unwrap();
+    let files = [(
+        "SKILL.md".into(),
+        SkillFile::new(BODY.as_bytes(), false, None),
+    )]
+    .into();
+    let staged = store
+        .stage_import("example", files, source, None, None)
+        .unwrap();
+    let id = staged.skills["example"].draft.as_ref().unwrap().id;
+    assert!(
+        store
+            .apply(
+                "example",
+                Action::SetInstallDraft {
+                    recipe: None,
+                    base_revision: None,
+                    expected_draft_revision: Some(id)
+                }
+            )
+            .is_err()
+    );
+    assert!(
+        store
+            .save_agent_draft("example", EDIT.into(), None, Some(id))
+            .is_err()
+    );
+    let published = publish(&store, id, None);
+    assert!(
+        store
+            .apply(
+                "example",
+                Action::SaveTextDraft {
+                    content: EDIT.into(),
+                    note: None,
+                    base_revision: Some(published),
+                    expected_draft_revision: None
+                }
+            )
+            .is_err()
+    );
+    assert!(
+        store
+            .apply(
+                "example",
+                Action::SetInstallDraft {
+                    recipe: None,
+                    base_revision: Some(published),
+                    expected_draft_revision: None
+                }
+            )
+            .is_err()
+    );
+}
+
+#[test]
 fn skills_lifecycle() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("aiproxy-skills.json");

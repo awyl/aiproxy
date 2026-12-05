@@ -8,7 +8,7 @@ const safe = path => typeof path === 'string' && path.length <= 512 &&
   path.split('/').every(p => /^[A-Za-z0-9_.-]{1,128}$/.test(p) && p !== '.' && p !== '..' && p.toLowerCase() !== '.git');
 const moduleFile = /\.(?:[cm]?[jt]s)$/;
 
-async function fileAt(root, path) {
+export async function fileAt(root, path) {
   if (!safe(path)) throw new Error('Unsafe Pi bundle path: '+path);
   let current = root;
   const parts = path.split('/');

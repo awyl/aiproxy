@@ -30,7 +30,7 @@ pub struct ApprovedInstall {
 }
 
 impl InstallRecipe {
-    pub(crate) fn approve(self) -> Result<ApprovedInstall, SkillsError> {
+    pub fn approve(self) -> Result<ApprovedInstall, SkillsError> {
         let sha256 = self.validated_digest()?;
         Ok(ApprovedInstall {
             recipe: self,

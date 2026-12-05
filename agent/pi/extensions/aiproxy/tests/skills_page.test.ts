@@ -71,8 +71,90 @@ it('discovers repository skills, selects a folder and imports the pinned revisio
   document.getElementById('import')!.dispatchEvent(new dom.window.Event('submit',{cancelable:true})); await settle();
   expect(calls).toEqual([
    {url:'/api/skills/discover',body:{url:'https://github.com/test/repo'}},
-   {url:'/api/skills/import',body:{url:'https://github.com/test/repo',commit,path:'plugin/skills/example',name:'example',note:'Ask before installing tools'}},
+   {url:'/api/skills/import',body:{url:'https://github.com/test/repo',commit,path:'plugin/skills/example',name:'example',server:false,note:'Ask before installing tools'}},
   ]);
+ } finally {dom.window.close();}
+});
+
+it.each([true,false])('uses a supported server first (%s) or explains the instructions-only fallback', async available => {
+ const page=readFileSync(new URL('../../../../../src/skills_page.html',import.meta.url),'utf8');
+ const commit='a'.repeat(40), url='https://github.com/test/repo';
+ const server={name:'fixture',path:'skills/fixture',recipe:{package:'fixture-server',version:'1.2.3',integrity:'sha512-test',mcp:{bin:'fixture',args:['mcp']}}};
+ const calls:unknown[]=[];
+ const dom=new JSDOM(page,{url:'https://proxy.test/skills',runScripts:'dangerously',beforeParse(w){
+  w.fetch=(async(path:string,init?:RequestInit)=>{
+   if(path.endsWith('/discover')) return Response.json({commit,skills:[{name:'fixture',path:'skills/fixture'}],
+     ...(available?{server}:{server_warning:'Could not use server.json: unsupported transport'})});
+   if(path.endsWith('/import')) calls.push(JSON.parse(String(init?.body)));
+   return Response.json({skills:{}});
+  }) as typeof w.fetch;
+ }});
+ try {
+  const d=dom.window.document, settle=()=>new Promise(r=>setTimeout(r,0)); await settle();
+  (d.getElementById('folder') as HTMLInputElement).value=url;
+  (d.getElementById('find-skills') as HTMLButtonElement).click(); await settle();
+  const picker=d.getElementById('skill-choice') as HTMLSelectElement;
+  expect(picker.disabled).toBe(available);
+  if (available) expect(d.getElementById('server-preview')?.textContent).toContain('fixture-server');
+  else {
+   expect(d.getElementById('server-warning')?.textContent).toContain('unsupported transport');
+   picker.value='0';
+  }
+  d.getElementById('import')!.dispatchEvent(new dom.window.Event('submit',{cancelable:true})); await settle();
+  expect(calls).toEqual([{url,commit,path:'skills/fixture',name:'fixture',note:null,server:available}]);
+ } finally {dom.window.close();}
+});
+
+it('moves one package editor to the clicked local card and hides edits on GitHub cards',async()=>{
+ const page=readFileSync(new URL('../../../../../src/skills_page.html',import.meta.url),'utf8');
+ const snapshot={id:1,files:{}};
+ const calls:{path:string,body:unknown}[]=[];
+ const dom=new JSDOM(page,{url:'https://proxy.test/skills',runScripts:'dangerously',beforeParse(w){
+  w.fetch=(async(path:string,init?:RequestInit)=>{
+   if(init?.body) calls.push({path,body:JSON.parse(String(init.body))});
+   return Response.json({skills:{one:{published:snapshot},two:{published:snapshot},upstream:{published:{...snapshot,source:{owner:'test'}}}}});
+  }) as typeof w.fetch;
+ }});
+ try {
+  const d=dom.window.document, settle=()=>new Promise(r=>setTimeout(r,0)); await settle();
+  const [one,two,upstream]=d.querySelectorAll('article');
+  expect(upstream.querySelector('[data-action=edit]')).toBeNull();
+  expect(upstream.querySelector('[data-action=edit-install]')).toBeNull();
+  expect(upstream.querySelector('[data-action=check-update]')).not.toBeNull();
+  const button=one.querySelector('[data-action=edit-install]') as HTMLButtonElement;
+  expect(button.querySelector('path')?.getAttribute('d')).not.toBe(one.querySelector('[data-action=edit] path')?.getAttribute('d'));
+  button.click();
+  expect(one.querySelector('#install-panel')).not.toBeNull();
+  (two.querySelector('[data-action=edit-install]') as HTMLButtonElement).click();
+  expect(one.querySelector('#install-panel')).toBeNull();
+  expect(two.querySelector('#install-panel')).not.toBeNull();
+  d.getElementById('install-editor')!.dispatchEvent(new dom.window.Event('submit',{cancelable:true})); await settle();
+  expect(calls[0]?.path).toBe('/api/skills/two/actions');
+  expect(d.querySelectorAll('#install-panel')).toHaveLength(1);
+ } finally {dom.window.close();}
+});
+
+it('labels an upstream update in the card header until approved or rejected', async () => {
+ const page=readFileSync(new URL('../../../../../src/skills_page.html',import.meta.url),'utf8');
+ const source={owner:'test'}, published={id:1,files:{},source};
+ const draft={id:2,base_revision:1,files:{},source};
+ const github={published};
+ const skills={github,first:{draft},local:{published:{id:1,files:{}},draft:{...draft,source:null}}};
+ const dom=new JSDOM(page,{url:'https://proxy.test/skills',runScripts:'dangerously',beforeParse(w){
+  w.fetch=(async(path:string)=>{
+   const skill=path.endsWith('/check-update')?{...github,draft}:github;
+   return Response.json({skills:{...skills,github:skill}});
+  }) as typeof w.fetch;
+ }});
+ try {
+  const d=dom.window.document, settle=()=>new Promise(r=>setTimeout(r,0)); await settle();
+  const badge=()=>[...d.querySelectorAll('.skill-heading')].filter(row=>row.textContent?.includes('Update pending approval'));
+  expect(badge()).toHaveLength(0);
+  (d.querySelector('[data-action=check-update]') as HTMLButtonElement).click(); await settle();
+  expect(badge()).toHaveLength(1);
+  expect(badge()[0]?.querySelector('h2')?.textContent).toBe('github');
+  (d.querySelector('article [data-action=reject]') as HTMLButtonElement).click(); await settle();
+  expect(badge()).toHaveLength(0);
  } finally {dom.window.close();}
 });
 

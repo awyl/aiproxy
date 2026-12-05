@@ -1,4 +1,5 @@
 //! Public GitHub repository imports through the pinned official skills library.
+use crate::skill_install::{ApprovedInstall, InstallRecipe};
 use crate::skills::{Files, SkillsError, Source, parse_metadata, valid_name, validate_files};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -41,17 +42,29 @@ pub(crate) struct Choice {
 pub(crate) struct Discovery {
     pub commit: String,
     pub skills: Vec<Choice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<ServerChoice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_warning: Option<String>,
+}
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct ServerChoice {
+    name: String,
+    path: Option<String>,
+    recipe: InstallRecipe,
 }
 pub(crate) struct Imported {
     pub name: String,
     pub files: Files,
     pub source: Source,
+    pub install: Option<ApprovedInstall>,
 }
 #[derive(Deserialize)]
 struct Copied {
     name: String,
     files: Files,
     commit: String,
+    recipe: Option<InstallRecipe>,
 }
 fn slug(s: &str) -> bool {
     !s.is_empty()
@@ -92,6 +105,7 @@ fn repository(url: &str) -> Result<Source, ImportError> {
         tracks_default: true,
         commit: String::new(),
         pi_entry: None,
+        server_manifest: None,
     })
 }
 
@@ -117,7 +131,14 @@ impl Github {
         let result: Discovery = self.run(json!({"action":"discover","url":format!("https://github.com/{}/{}",source.owner,source.repo)})).await?;
         let mut seen = BTreeSet::new();
         if !sha(&result.commit)
-            || result.skills.is_empty()
+            || (result.skills.is_empty()
+                && result.server.is_none()
+                && result.server_warning.is_none())
+            || result.server.as_ref().is_some_and(|server| {
+                !valid_name(&server.name)
+                    || server.path.as_deref().is_some_and(|path| !folder(path))
+                    || server.recipe.validated_digest().is_err()
+            })
             || result.skills.len() > 256
             || result.skills.iter().any(|s| {
                 !valid_name(&s.name)
@@ -142,6 +163,7 @@ impl Github {
         path: &str,
         name: &str,
         pi_entry: Option<String>,
+        server: Option<bool>,
     ) -> Result<Imported, ImportError> {
         let mut source = repository(url)?;
         if !sha(commit) || !folder(path) || !valid_name(name) {
@@ -152,6 +174,7 @@ impl Github {
         source.folder = path.into();
         source.commit = commit.into();
         source.pi_entry = pi_entry;
+        source.server_manifest = server;
         self.copy(source, name, false).await
     }
 
@@ -191,7 +214,7 @@ impl Github {
                 "action":if update {"update"} else {"import"},
                 "url":format!("https://github.com/{}/{}",source.owner,source.repo),
                 "commit":source.commit, "ref":source.tracked_ref,
-                "path":source.folder, "name":name, "pi_entry":source.pi_entry,
+                "path":source.folder, "name":name, "pi_entry":source.pi_entry, "server":source.server_manifest,
             }))
             .await?;
         if copied.name != name
@@ -217,11 +240,18 @@ impl Github {
         {
             return Err(ImportError::Invalid("upstream changed the skill name"));
         }
+        let install = copied.recipe.map(InstallRecipe::approve).transpose()?;
+        if source.server_manifest == Some(true) && install.is_none() {
+            return Err(ImportError::Upstream(
+                "Server import did not return a recipe.".into(),
+            ));
+        }
         source.commit = copied.commit;
         Ok(Imported {
             name: name.into(),
             files: copied.files,
             source,
+            install,
         })
     }
 
@@ -381,6 +411,12 @@ if(input.action==='discover'){
 }else{
  const data=Buffer.from('---\nname: example\ndescription: Example\n---\nBODY-TEST\n').toString('base64');
  const files={'SKILL.md':{data,executable:false,blob:null}};
+ if(mode.startsWith('recipe')){
+   const recipe={package:'example-server',version:mode==='recipe2'?'2.0.0':'1.0.0',
+    integrity:'sha512-'+Buffer.alloc(64).toString('base64'),mcp:{bin:'example-server',args:['mcp']}};
+   console.log(JSON.stringify({name:'example',commit,files,...(input.server!==false && {recipe})}));
+   process.exit(0);
+ }
  if(mode==='old') files['whole-app.md']={data:Buffer.from('Companion').toString('base64'),executable:false,blob:null};
  if(input.pi_entry==='pi/hook.ts'){
   const hook={entry:input.pi_entry,skill_path:'skill/SKILL.md'};
@@ -411,8 +447,117 @@ if(input.action==='discover'){
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
-        (status, serde_json::from_slice(&bytes).unwrap())
+        (
+            status,
+            serde_json::from_slice(&bytes)
+                .unwrap_or_else(|_| json!(String::from_utf8_lossy(&bytes))),
+        )
     }
+    #[tokio::test]
+    async fn manifest_recipe_updates_stage_without_markdown_changes() {
+        let (dir, github) = fixture();
+        let store = Arc::new(SkillsStore::open(dir.path().join("skills.json")).unwrap());
+        let app = crate::dashboard_auth::DashboardAuth::new(Some("admin".into())).api(
+            crate::skills_api::router(
+                store.clone(),
+                crate::skills_mcp::DraftTokens::default(),
+                github,
+            ),
+        );
+        let url = "https://github.com/test/repo";
+        let mode = dir.path().join("mode");
+        std::fs::write(&mode, "recipe1").unwrap();
+        let (status, body) = request(
+            &app,
+            "/api/skills/import",
+            json!({"url":url,"commit":COMMIT,"path":"skill","name":"example","server":true}),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let draft = &body["skills"]["example"]["draft"];
+        assert_eq!(draft["install"]["recipe"]["version"], "1.0.0");
+        let id = &draft["id"];
+        let actions = "/api/skills/example/actions";
+        assert_eq!(
+            request(
+                &app,
+                actions,
+                json!({"action":"publish","draft_revision":id})
+            )
+            .await
+            .0,
+            409
+        );
+        let (status,body)=request(&app,actions,json!({"action":"publish","draft_revision":id,"install_sha256":draft["install"]["sha256"]})).await;
+        assert_eq!(status, 200, "{body}");
+        let published = &body["skills"]["example"]["published"];
+        let revision = &published["id"];
+        let update = "/api/skills/example/check-update";
+        let (status, body) = request(&app, update, json!({"revision":revision})).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["message"], "No skill changes.");
+        std::fs::write(&mode, "recipe2").unwrap();
+        let (status, body) = request(&app, update, json!({"revision":revision})).await;
+        assert_eq!(status, 200, "{body}");
+        let candidate = &body["skills"]["example"];
+        assert_eq!(candidate["draft"]["files"], published["files"]);
+        assert_eq!(candidate["draft"]["install"]["recipe"]["version"], "2.0.0");
+        assert_eq!(
+            candidate["published"]["install"]["recipe"]["version"],
+            "1.0.0"
+        );
+        assert_eq!(candidate["enabled"], false);
+    }
+
+    #[tokio::test]
+    async fn legacy_import_gets_a_recipe_but_explicit_instructions_only_does_not() {
+        for mode in [None, Some(false)] {
+            let (dir, github) = fixture();
+            let store = Arc::new(SkillsStore::open(dir.path().join("skills.json")).unwrap());
+            let app = crate::dashboard_auth::DashboardAuth::new(Some("admin".into())).api(
+                crate::skills_api::router(
+                    store.clone(),
+                    crate::skills_mcp::DraftTokens::default(),
+                    github,
+                ),
+            );
+            let url = "https://github.com/test/repo";
+            std::fs::write(dir.path().join("mode"), "delete").unwrap();
+            let (status, body) = request(
+                &app,
+                "/api/skills/import",
+                json!({"url":url,"commit":COMMIT,"path":"skill","name":"example","server":mode}),
+            )
+            .await;
+            assert_eq!(status, 200, "{body}");
+            let id = &body["skills"]["example"]["draft"]["id"];
+            let (status, body) = request(
+                &app,
+                "/api/skills/example/actions",
+                json!({"action":"publish","draft_revision":id}),
+            )
+            .await;
+            assert_eq!(status, 200, "{body}");
+            let revision = &body["skills"]["example"]["published"]["id"];
+            std::fs::write(dir.path().join("mode"), "recipe1").unwrap();
+            let (status, body) = request(
+                &app,
+                "/api/skills/example/check-update",
+                json!({"revision":revision}),
+            )
+            .await;
+            assert_eq!(status, 200, "{body}");
+            if mode.is_none() {
+                assert_eq!(
+                    body["skills"]["example"]["draft"]["install"]["recipe"]["version"],
+                    "1.0.0"
+                );
+            } else {
+                assert_eq!(body["message"], "No skill changes.");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn hook_import_requires_exact_code_approval_and_stages_hook_only_update() {
         let (dir, github) = fixture();
@@ -583,14 +728,17 @@ if(input.action==='discover'){
             request(&app2, "/api/skills/example/check-update", check2).await
         });
         started(dir.path()).await;
-        let agent = store
-            .save_agent_draft(
+        let published = published.skills["example"].published.as_ref().unwrap();
+        let concurrent = store
+            .stage_import(
                 "example",
-                "---\nname: example\ndescription: Example\n---\nAgent edit".into(),
+                published.files.clone(),
+                published.source.clone().unwrap(),
                 Some(revision),
                 None,
             )
             .unwrap();
+        let other_draft = concurrent.skills["example"].draft.as_ref().unwrap().id;
         std::fs::write(dir.path().join("resume"), "").unwrap();
         assert_eq!(pending.await.unwrap().0, 409);
         assert_eq!(
@@ -599,13 +747,13 @@ if(input.action==='discover'){
                 .as_ref()
                 .unwrap()
                 .id,
-            agent
+            other_draft
         );
         store
             .apply(
                 "example",
                 Action::Reject {
-                    draft_revision: agent,
+                    draft_revision: other_draft,
                 },
             )
             .unwrap();
@@ -629,6 +777,7 @@ if(input.action==='discover'){
             tracks_default: false,
             commit: COMMIT.into(),
             pi_entry: None,
+            server_manifest: None,
         };
         let fetched = github.fetch(source.clone(), "example").await.unwrap();
         assert_eq!(fetched.source, source);
@@ -644,7 +793,8 @@ if(input.action==='discover'){
                     &"b".repeat(40),
                     "skill",
                     "example",
-                    None
+                    None,
+                    None,
                 )
                 .await
                 .is_err()

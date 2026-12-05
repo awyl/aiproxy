@@ -112,7 +112,9 @@ override file: `models.json` is not read.
 
 Set `"installSkills": "my-skill"` in `~/.pi/agent/aiproxy.json` and set its
 global `baseUrl`. A project cannot add install entries or redirect them.
-Under **Skills → Edit Pi install recipe**, stage and publish a definition like:
+**Skills → Import skill** previews the Pi recipe automatically when the GitHub repository declares a supported npm/stdio server in `server.json`. Review and publish the draft, then enable it. For GitHub imports, use **Check for update** rather than editing the skill or recipe locally.
+
+For a locally created skill, use its package icon (**Edit Pi install recipe**) to stage and publish a definition like:
 
 ```json
 {
