@@ -6,7 +6,7 @@ use crate::api::anthropic::anthropic_router_with_subs;
 use crate::api::openai::openai_router_with_subs;
 use crate::config::Config;
 use crate::discovery::ModelRegistry;
-use crate::providers::build_providers;
+use crate::providers::build_providers_with_versions;
 use axum::Router;
 use axum::routing::{get, post};
 use std::sync::Arc;
@@ -73,7 +73,22 @@ pub async fn build_with_options(
         Some(config_path.as_path()),
         &codex.token_url,
     ));
-    let providers = build_providers(&config, &codex_managers);
+    let versions_path =
+        crate::aliases::runtime_state_path(&config_path, "aiproxy-codex-client-versions.json");
+    let versions = Arc::new(
+        crate::codex_client_versions::CodexClientVersions::load(versions_path.clone()).map_err(
+            |e| {
+                std::io::Error::new(
+                    e.kind(),
+                    format!(
+                        "Codex client version state {}: {e}",
+                        versions_path.display()
+                    ),
+                )
+            },
+        )?,
+    );
+    let providers = build_providers_with_versions(&config, &codex_managers, versions.clone());
     let mut visibility_defaults = std::collections::BTreeMap::new();
     for (upstream, provider) in config.upstreams.iter().zip(&providers) {
         let Some(default) = provider.free_only_default() else {
@@ -112,6 +127,7 @@ pub async fn build_with_options(
     })?;
     tracing::info!(path = %aliases_path.display(), "model alias state");
     let mut registry = ModelRegistry::with_aliases(providers, aliases)?;
+    registry.codex_versions = versions;
     let visibility_path =
         crate::aliases::runtime_state_path(&config_path, "aiproxy-model-visibility.json");
     registry.visibility = crate::model_visibility::ModelVisibility::load(
@@ -311,7 +327,11 @@ pub async fn build_with_options(
                 .route("/api/codex/start", post(crate::setup::codex_start))
                 .route("/api/codex/complete", post(crate::setup::codex_complete))
                 .route("/api/codex/status", get(crate::setup::codex_status))
-                .route("/api/codex/providers", get(crate::setup::codex_providers)),
+                .route("/api/codex/providers", get(crate::setup::codex_providers))
+                .route(
+                    "/api/codex/client-version",
+                    axum::routing::put(crate::setup::set_codex_client_version),
+                ),
         )
         .with_state(state.clone());
     let hosts = crate::mcp::mcp_allowed_hosts(&host, &config.mcp.allowed_hosts);

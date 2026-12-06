@@ -424,3 +424,231 @@ async fn codex_device_login_then_responses_relay_end_to_end() {
     assert_eq!(streamed_responses_call(&base).await, SSE);
     assert_codex_wire(&backend);
 }
+
+#[tokio::test]
+async fn dashboard_changes_only_selected_codex_discovery_version_and_persists_it() {
+    use axum::extract::RawQuery;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let requests = seen.clone();
+    let hold = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let gate = (hold.clone(), started.clone(), release.clone());
+    let backend = spawn(Router::new().route(
+        "/codex/models",
+        get(move |headers: HeaderMap, RawQuery(query): RawQuery| {
+            let requests = requests.clone();
+            let (hold, started, release) = gate.clone();
+            async move {
+                let version = query
+                    .unwrap()
+                    .strip_prefix("client_version=")
+                    .unwrap()
+                    .to_owned();
+                let account = headers["chatgpt-account-id"].to_str().unwrap();
+                if account == "alice" && version == "1.2.3" && hold.swap(false, Ordering::SeqCst) {
+                    started.notify_one();
+                    release.notified().await;
+                }
+                requests.lock().unwrap().push((
+                    headers["chatgpt-account-id"].to_str().unwrap().to_owned(),
+                    version.clone(),
+                ));
+                if version == "9.9.9" {
+                    return (StatusCode::BAD_GATEWAY, "catalog unavailable").into_response();
+                }
+                json_response(
+                    json!({"models": [{"slug": format!("model-{version}"), "visibility": "list"}]}),
+                )
+            }
+        }),
+    ))
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("aiproxy.yaml");
+    let yaml = format!(
+        "bind: 127.0.0.1:0\ntoken: e2e-tok\nupstreams:\n  - {{kind: openai-codex, name: alice, discover: true, models: [fallback], base_url: {backend}, client_version: 1.2.3}}\n  - {{kind: openai-codex, name: bob, discover: true, base_url: {backend}, client_version: 2.3.4}}\n  - {{kind: openai-codex, name: static, discover: false, models: [fixed], base_url: {backend}, client_version: 3.4.5}}\n  - {{kind: openai, models: [other]}}"
+    );
+    let expires_at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        + 86_400_000;
+    for name in ["alice", "bob"] {
+        let payload = json!({"https://api.openai.com/auth": {"chatgpt_account_id": name}});
+        let access = format!(
+            "header.{}.sig",
+            aiproxy::codex_oauth::base64_url_encode(payload.to_string().as_bytes())
+        );
+        std::fs::write(
+            dir.path().join(format!("openai-codex-oauth-{name}.json")),
+            json!({"access": access, "refresh": "fixture", "expires_at_ms": expires_at_ms})
+                .to_string(),
+        )
+        .unwrap();
+    }
+    async fn gateway(yaml: &str, config: &std::path::Path) -> String {
+        let (listener, app) = server::build(Config::from_yaml(yaml).unwrap(), config.to_owned())
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+    let base = gateway(&yaml, &config).await;
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    let client = reqwest::Client::new();
+    let set = |provider: &str, version: Value| {
+        client
+            .put(format!("{base}/api/codex/client-version"))
+            .json(&json!({"provider": provider, "client_version": version}))
+    };
+    let alice = "openai-codex=alice";
+    assert_eq!(
+        set(alice, json!("4.5.6")).send().await.unwrap().status(),
+        401
+    );
+    for (provider, version) in [("openai", json!("4.5.6")), (alice, json!("4.5.6&x=y"))] {
+        assert_eq!(
+            set(provider, version)
+                .bearer_auth("e2e-tok")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            400
+        );
+    }
+    assert_eq!(
+        client
+            .put(format!("{base}/api/codex/client-version"))
+            .bearer_auth("e2e-tok")
+            .json(&json!({"provider": alice}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        422
+    );
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    let save = |version| set(alice, version).bearer_auth("e2e-tok").send();
+    let saved = save(json!("4.5.6"))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(saved["client_version"], "4.5.6");
+    assert_eq!(saved["discovery_error"], Value::Null);
+    assert_eq!(
+        &seen.lock().unwrap()[2..],
+        &[("alice".into(), "4.5.6".into())]
+    );
+
+    let failed = save(json!("9.9.9"))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(failed["client_version"], "9.9.9");
+    assert!(failed["discovery_error"].is_string());
+    let catalog = client
+        .get(format!("{base}/api/models"))
+        .bearer_auth("e2e-tok")
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(catalog["providers"][0]["client_version"], "9.9.9");
+    assert_eq!(catalog["providers"][0]["models"][0]["id"], "model-4.5.6");
+    assert_eq!(catalog["providers"][1]["client_version"], "2.3.4");
+    assert!(catalog["providers"][3].get("client_version").is_none());
+
+    save(json!("4.5.6"))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    set("openai-codex=static", json!("6.7.8"))
+        .bearer_auth("e2e-tok")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(seen.lock().unwrap().len(), 5);
+    let stored: Value = serde_json::from_slice(
+        &std::fs::read(dir.path().join("aiproxy-codex-client-versions.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        stored,
+        json!({"openai-codex=alice": "4.5.6", "openai-codex=static": "6.7.8"})
+    );
+    let restarted = gateway(&yaml, &config).await;
+    assert!(seen.lock().unwrap()[5..].contains(&("alice".into(), "4.5.6".into())));
+    let cleared: Value = client
+        .put(format!("{restarted}/api/codex/client-version"))
+        .bearer_auth("e2e-tok")
+        .json(&json!({"provider": alice, "client_version": null}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cleared["client_version"], "1.2.3");
+    assert_eq!(cleared["client_version_override"], Value::Null);
+    assert_eq!(
+        seen.lock().unwrap().last().unwrap(),
+        &("alice".into(), "1.2.3".into())
+    );
+
+    hold.store(true, Ordering::SeqCst);
+    let reload = tokio::spawn(
+        client
+            .post(format!("{restarted}/api/reload"))
+            .bearer_auth("e2e-tok")
+            .send(),
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    let newer = client
+        .put(format!("{restarted}/api/codex/client-version"))
+        .bearer_auth("e2e-tok")
+        .json(&json!({"provider": alice, "client_version": "7.8.9"}))
+        .send();
+    tokio::pin!(newer);
+    let waited = tokio::time::timeout(std::time::Duration::from_millis(150), &mut newer).await;
+    release.notify_one();
+    assert!(
+        waited.is_err(),
+        "save returned before the old refresh finished"
+    );
+    reload.await.unwrap().unwrap().error_for_status().unwrap();
+    newer.await.unwrap().error_for_status().unwrap();
+    let latest: Value = client
+        .get(format!("{restarted}/api/models"))
+        .bearer_auth("e2e-tok")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(latest["providers"][0]["models"][0]["id"], "model-7.8.9");
+}

@@ -10,11 +10,12 @@ h1 { font-size: 1.4rem; }
 .sub { color: #666; margin-bottom: 1rem; }
 button { font-size: 1rem; padding: 0.5rem 1rem; cursor: pointer; }
 details.provider { border: 1px solid #ddd; border-radius: 6px; margin: 0.5rem 0; }
-details.provider > summary { cursor: pointer; padding: 0.6rem 1rem; display: flex; gap: 1rem; align-items: baseline; }
+details.provider > summary { cursor: pointer; padding: 0.6rem 1rem; display: flex; gap: 0.25rem 1rem; align-items: baseline; flex-wrap: wrap; }
 details.provider[open] > summary { border-bottom: 1px solid #eee; }
 .id { font-family: ui-monospace, monospace; font-weight: 600; }
 .count { color: #16a34a; white-space: nowrap; }
 .count.zero { color: #999; }
+.version { color: #666; font-size: 0.85rem; }
 .error { color: #dc2626; font-family: ui-monospace, monospace; font-size: 0.8rem; }
 ul { margin: 0; padding: 0.5rem 1rem 0.75rem 2rem; }
 li { font-family: ui-monospace, monospace; font-size: 0.85rem; padding: 0.1rem 0; }
@@ -63,6 +64,9 @@ function render(data) {
     const freeLabel = p.id.split('=')[0] === 'nvidia' ? 'Free Endpoint' : 'Free';
     const count = '<span class="count' + (models.length ? '' : ' zero') + '">' +
       models.length + (models.length === 1 ? ' model' : ' models') + '</span>';
+    const version = p.client_version
+      ? '<span class="version">Codex client ' + escapeHtml(p.client_version) + '</span>'
+      : '';
     const flag = p.error ? ' <span class="error">probe failed</span>' : '';
     const list = models.map(m =>
       '<li>' + escapeHtml(m.id) +
@@ -78,7 +82,7 @@ function render(data) {
       : '';
     return '<details class="provider" data-id="' + escapeHtml(p.id) + '"' +
       (openIds.has(p.id) ? ' open' : '') + '>' +
-      '<summary><span class="id">' + escapeHtml(p.id) + '</span>' + count + flag + '</summary>' +
+      '<summary><span class="id">' + escapeHtml(p.id) + '</span>' + count + version + flag + '</summary>' +
       freeToggle + errorLine +
       (models.length ? '<ul>' + list + '</ul>' : '') +
       '</details>';

@@ -4,6 +4,11 @@ All notable changes to aiproxy will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+- Set or clear a Codex account's model discovery client version in `/setup` without restarting. `/models` shows the effective version and retains the last working catalog when discovery fails.
+
 ## [0.7.1] - 2026-12-05
 
 ### Changed

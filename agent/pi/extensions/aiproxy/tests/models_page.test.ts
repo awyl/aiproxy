@@ -214,3 +214,10 @@ it("sends the token and new model policy, then renders the server's catalog", as
     dom.window.close();
   }
 });
+
+it("shows the effective Codex version in its upstream heading only", async () => {
+  const { dom } = await page(CATALOG.map(p => p.id === "openai-codex" ? { ...p, client_version: "4.5.6" } : p));
+  expect(section(dom, "openai-codex").querySelector("summary")?.textContent).toContain("Codex client 4.5.6");
+  expect(section(dom, "opencode-go").querySelector("summary")?.textContent).not.toContain("Codex client");
+  expect(section(dom, "openai-codex").querySelector("ul")?.textContent).not.toContain("4.5.6");
+});

@@ -37,6 +37,7 @@ pub struct OpenAiCodexProvider {
     /// newer than this value, so it is the first thing to bump when a model is
     /// missing (see `codex_oauth::CODEX_CLIENT_VERSION`).
     client_version: Option<String>,
+    versions: Arc<crate::codex_client_versions::CodexClientVersions>,
     manager: Arc<CodexTokenManager>,
     client: Client,
 }
@@ -60,6 +61,7 @@ impl OpenAiCodexProvider {
             models,
             discover: false,
             client_version: None,
+            versions: Arc::default(),
             manager,
             client: crate::providers::default_http_client(),
         }
@@ -79,9 +81,16 @@ impl OpenAiCodexProvider {
         self
     }
 
-    /// Config `client_version:` → `AIPROXY_CODEX_CLIENT_VERSION` → default.
+    pub(crate) fn with_versions(
+        mut self,
+        versions: Arc<crate::codex_client_versions::CodexClientVersions>,
+    ) -> Self {
+        self.versions = versions;
+        self
+    }
+
     fn effective_client_version(&self) -> String {
-        codex_oauth::resolve_client_version(self.client_version.as_deref())
+        self.codex_client_version().expect("Codex version").0
     }
 
     fn url(&self) -> String {
@@ -211,7 +220,22 @@ impl Provider for OpenAiCodexProvider {
         ModelSurface::Responses
     }
 
+    fn codex_client_version(&self) -> Option<(String, Option<String>)> {
+        let configured = self.versions.get(&self.id);
+        let effective = codex_oauth::resolve_client_version(
+            configured.as_deref().or(self.client_version.as_deref()),
+        );
+        Some((effective, configured))
+    }
+
     async fn list_models(&self) -> Result<Vec<Model>, ProviderError> {
+        match self.probe_models().await {
+            Err((_, models)) if !models.is_empty() => Ok(models),
+            result => result.map_err(|(error, _)| error),
+        }
+    }
+
+    async fn probe_models(&self) -> Result<Vec<Model>, (ProviderError, Vec<Model>)> {
         if !self.discover {
             return Ok(self.static_models());
         }
@@ -226,14 +250,7 @@ impl Provider for OpenAiCodexProvider {
                     surface: ModelSurface::Responses,
                 })
                 .collect()),
-            // Keep serving the configured catalog when the probe cannot answer
-            // (logged out, upstream error, malformed payload)…
-            Err(e) if !self.models.is_empty() => {
-                tracing::warn!(provider = %self.id, error = ?e, "codex catalog probe failed; using the configured models");
-                Ok(self.static_models())
-            }
-            // …and only surface the failure when there is nothing to fall back to.
-            Err(e) => Err(e),
+            Err(error) => Err((error, self.static_models())),
         }
     }
 

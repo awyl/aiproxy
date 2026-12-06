@@ -35,14 +35,24 @@ interface Posted {
 
 /** jsdom document with a stubbed fetch; returns the DOM plus what was POSTed.
  * `subs` stands in for GET /api/codex/providers (the multi-subscription list). */
-async function page(status: Record<string, unknown>, subs?: unknown[]) {
+async function page(status: Record<string, unknown>, subs?: unknown[], search = "") {
   const posted: Posted[] = [];
   const dom = new JSDOM(PAGE, {
     runScripts: "dangerously",
-    url: "http://127.0.0.1:8080/setup",
+    url: "http://127.0.0.1:8080/setup" + search,
     beforeParse(window) {
       window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
+        if (init?.method === "PUT") {
+          const body = JSON.parse(String(init.body));
+          posted.push({ url, body });
+          return new Response(JSON.stringify({
+            provider: body.provider,
+            client_version: body.client_version ?? "1.2.3",
+            client_version_override: body.client_version,
+            discovery_error: body.client_version ? "catalog unavailable" : null,
+          }));
+        }
         if (init?.method === "POST") {
           posted.push({ url, body: JSON.parse(String(init.body)) });
           return new Response(JSON.stringify({ state: "logged_in" }), {
@@ -223,4 +233,37 @@ describe("setup page", () => {
     await tick(dom);
     expect(dom.window.document.querySelector(".card")).toBe(before);
   });
+});
+
+it("saves and clears the selected Codex version without losing edits to polling", async () => {
+  const status = {
+    ...AUTHORIZING,
+    provider: "openai-codex=bob",
+    client_version: "1.2.3",
+    client_version_override: null,
+  };
+  const { dom, posted } = await page(status, TWO_SUBS, "?provider=openai-codex%3Dbob");
+  const doc = dom.window.document;
+  const input = () => doc.querySelector<HTMLInputElement>(".card #client-version")!;
+  try {
+    expect(input()?.value).toBe("1.2.3");
+    input().value = "4.5.6";
+    status.expires_in--;
+    await tick(dom);
+    expect(input().value).toBe("4.5.6");
+    doc.querySelector<HTMLButtonElement>("#save-client-version")!.click();
+    await settle(dom);
+    expect(posted[0]).toEqual({
+      url: "/api/codex/client-version",
+      body: { provider: "openai-codex=bob", client_version: "4.5.6" },
+    });
+    expect(cardText(dom)).toContain("catalog unavailable");
+    doc.querySelector<HTMLButtonElement>("#clear-client-version")!.click();
+    await settle(dom);
+    expect(posted[1]?.body).toEqual({ provider: "openai-codex=bob", client_version: null });
+    expect(input().value).toBe("1.2.3");
+    expect(cardText(dom)).not.toContain("catalog unavailable");
+  } finally {
+    dom.window.close();
+  }
 });

@@ -174,6 +174,14 @@ pub type CodexManagers =
     std::collections::HashMap<String, Arc<crate::codex_oauth::CodexTokenManager>>;
 
 pub fn build_providers(cfg: &Config, codex: &CodexManagers) -> Vec<Arc<dyn Provider>> {
+    build_providers_with_versions(cfg, codex, Arc::default())
+}
+
+pub(crate) fn build_providers_with_versions(
+    cfg: &Config,
+    codex: &CodexManagers,
+    versions: Arc<crate::codex_client_versions::CodexClientVersions>,
+) -> Vec<Arc<dyn Provider>> {
     let ids = cfg.provider_ids();
     cfg.upstreams
         .iter()
@@ -197,7 +205,7 @@ pub fn build_providers(cfg: &Config, codex: &CodexManagers) -> Vec<Arc<dyn Provi
                         &crate::codex_oauth::token_url(),
                     ))
                 });
-                Arc::new(OpenAiCodexProvider::new(u, &id, manager))
+                Arc::new(OpenAiCodexProvider::new(u, &id, manager).with_versions(versions.clone()))
             }
             UpstreamKind::Minimax
             | UpstreamKind::Zai

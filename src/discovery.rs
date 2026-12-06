@@ -11,6 +11,8 @@ pub struct ModelRegistry {
     pub(crate) visibility: crate::model_visibility::ModelVisibility,
     aliases: crate::aliases::AliasStore,
     providers: Vec<Arc<dyn Provider>>,
+    pub(crate) codex_versions: Arc<crate::codex_client_versions::CodexClientVersions>,
+    refresh_lock: tokio::sync::Mutex<()>,
     catalog: RwLock<BTreeMap<String, Vec<Model>>>,
     /// Last probe failure per provider, kept so the `/models` page can show why
     /// a provider has no models (a failed probe retains last-known entries, so
@@ -36,6 +38,7 @@ pub struct ProviderCatalog {
     pub id: String,
     pub models: Vec<Model>,
     pub error: Option<String>,
+    pub client_version: Option<String>,
 }
 
 /// Next error map for a discovery round: a provider that answered clears its
@@ -99,6 +102,8 @@ impl ModelRegistry {
             ),
             aliases: crate::aliases::AliasStore::memory(),
             providers,
+            codex_versions: Arc::default(),
+            refresh_lock: tokio::sync::Mutex::new(()),
             catalog: RwLock::new(BTreeMap::new()),
             last_errors: RwLock::new(BTreeMap::new()),
         }
@@ -171,8 +176,34 @@ impl ModelRegistry {
     /// work as `refresh`, but the failures come back to the caller instead of
     /// only reaching the log (`POST /api/reload` shows them).
     pub async fn refresh_report(&self) -> Vec<RefreshOutcome> {
+        let _guard = self.refresh_lock.lock().await;
+        self.refresh_matching(None).await
+    }
+
+    pub(crate) async fn set_codex_client_version(
+        &self,
+        id: &str,
+        version: Option<String>,
+    ) -> std::io::Result<()> {
+        let _guard = self.refresh_lock.lock().await;
+        let versions = self.codex_versions.clone();
+        let target = id.to_owned();
+        tokio::task::spawn_blocking(move || versions.set(target, version)).await??;
+        self.refresh_matching(Some(id)).await;
+        Ok(())
+    }
+
+    pub(crate) fn probe_error(&self, id: &str) -> Option<String> {
+        self.last_errors.read().unwrap().get(id).cloned()
+    }
+
+    async fn refresh_matching(&self, only: Option<&str>) -> Vec<RefreshOutcome> {
         let mut set = JoinSet::new();
-        for p in &self.providers {
+        for p in self
+            .providers
+            .iter()
+            .filter(|p| only.is_none_or(|id| p.id() == id))
+        {
             let p = p.clone();
             set.spawn(async move {
                 // NVIDIA also fetches a filtered web catalog and its remaining
@@ -182,12 +213,16 @@ impl ModelRegistry {
                 } else {
                     10
                 };
-                let deadline = tokio::time::timeout(Duration::from_secs(secs), p.list_models());
+                let deadline = tokio::time::timeout(Duration::from_secs(secs), p.probe_models());
                 match deadline.await {
                     Ok(Ok(models)) => (p.id().to_string(), Some(models), None),
-                    Ok(Err(e)) => {
+                    Ok(Err((e, fallback))) => {
                         tracing::warn!(provider = %p.id(), "model discovery failed: {e:?}");
-                        (p.id().to_string(), None, Some(format!("{e:?}")))
+                        (
+                            p.id().to_string(),
+                            (!fallback.is_empty()).then_some(fallback),
+                            Some(format!("{e:?}")),
+                        )
                     }
                     Err(_) => {
                         tracing::warn!(provider = %p.id(), "model discovery timed out");
@@ -202,14 +237,16 @@ impl ModelRegistry {
         }
         let mut updated: BTreeMap<String, Vec<Model>> = BTreeMap::new();
         let mut failed: Vec<(String, String)> = Vec::new();
+        let mut fallbacks = BTreeMap::new();
         while let Some(res) = set.join_next().await {
             if let Ok((id, models, error)) = res {
-                match (models, error) {
-                    (Some(models), _) => {
-                        updated.insert(id, models);
+                if let Some(error) = error {
+                    if let Some(models) = models {
+                        fallbacks.insert(id.clone(), models);
                     }
-                    (None, Some(error)) => failed.push((id, error)),
-                    (None, None) => {}
+                    failed.push((id, error));
+                } else if let Some(models) = models {
+                    updated.insert(id, models);
                 }
             }
         }
@@ -217,6 +254,9 @@ impl ModelRegistry {
         {
             let cat = self.catalog.read().unwrap();
             for (id, models) in cat.iter() {
+                if only.is_some_and(|target| id != target) {
+                    continue;
+                }
                 updated.entry(id.clone()).or_insert_with(|| {
                     let mut models = models.clone();
                     // Availability can be retained, but a free offer may have expired.
@@ -226,6 +266,9 @@ impl ModelRegistry {
                     models
                 });
             }
+        }
+        for (id, models) in fallbacks {
+            updated.entry(id).or_insert(models);
         }
         // counts come after the retain, so they show what a client will actually
         // see (a failed probe keeps serving last-known models)
@@ -248,7 +291,11 @@ impl ModelRegistry {
             }
         }
         report.sort_by(|a, b| a.id.cmp(&b.id));
-        *self.catalog.write().unwrap() = updated;
+        if only.is_some() {
+            self.catalog.write().unwrap().extend(updated);
+        } else {
+            *self.catalog.write().unwrap() = updated;
+        }
         // `updated` also holds the retained entries of providers that failed, so
         // pass only the ids that actually answered this round.
         let answered: Vec<String> = report
@@ -278,6 +325,7 @@ impl ModelRegistry {
                 ProviderCatalog {
                     models: cat.get(&id).cloned().unwrap_or_default(),
                     error: errors.get(&id).cloned(),
+                    client_version: p.codex_client_version().map(|(version, _)| version),
                     id,
                 }
             })

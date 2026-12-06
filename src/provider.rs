@@ -138,6 +138,17 @@ pub trait Provider: Send + Sync + 'static {
     /// Auto-discovery: fetch this upstream's model list.
     async fn list_models(&self) -> Result<Vec<Model>, ProviderError>;
 
+    /// Discovery may report a failed probe along with a configured fallback.
+    async fn probe_models(&self) -> Result<Vec<Model>, (ProviderError, Vec<Model>)> {
+        self.list_models()
+            .await
+            .map_err(|error| (error, Vec::new()))
+    }
+
+    fn codex_client_version(&self) -> Option<(String, Option<String>)> {
+        None
+    }
+
     /// OpenAI chat-completions surface. The raw request body is relayed
     /// byte-for-byte (only the top-level model id is prefix-stripped) so
     /// upstream-side request caching sees the client's exact serialization.

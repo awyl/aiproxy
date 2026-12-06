@@ -34,10 +34,14 @@ fn catalog_json(state: &AppState) -> Value {
                     })
                 })
                 .collect::<Vec<_>>();
-            json!({
+            let mut data = json!({
                 "id": p.id, "count": models.len(), "models": models, "error": p.error,
                 "free_models_only": free_only,
-            })
+            });
+            if let Some(version) = &p.client_version {
+                data["client_version"] = json!(version);
+            }
+            data
         })
         .collect::<Vec<_>>();
     json!({"total": total, "providers": providers})

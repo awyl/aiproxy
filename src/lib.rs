@@ -1,6 +1,7 @@
 pub mod aliases;
 pub mod api;
 pub mod auth;
+mod codex_client_versions;
 pub mod codex_oauth;
 pub mod config;
 mod dashboard_auth;

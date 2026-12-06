@@ -498,7 +498,63 @@ pub async fn codex_status(
     // only the config file loses the state file when it is recreated.
     body["state_path"] = json!(manager.state_path().display().to_string());
     body["state_file"] = state_file_json(manager.state_path());
+    add_codex_version(&state, &id, &mut body);
     Ok(Json(body))
+}
+
+fn add_codex_version(state: &AppState, id: &str, body: &mut Value) {
+    if let Some((effective, override_version)) = state
+        .registry
+        .provider(id)
+        .and_then(|p| p.codex_client_version())
+    {
+        body["client_version"] = json!(effective);
+        body["client_version_override"] = json!(override_version);
+        body["discovery_error"] = json!(state.registry.probe_error(id));
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct CodexClientVersionSetting {
+    provider: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    client_version: Option<String>,
+}
+
+pub(crate) async fn set_codex_client_version(
+    State(state): State<AppState>,
+    Json(setting): Json<CodexClientVersionSetting>,
+) -> Result<Json<Value>, ApiError> {
+    let (id, _) = select_provider(&state, Some(&setting.provider))?;
+    let version = setting.client_version.map(|value| value.trim().to_owned());
+    if version
+        .as_deref()
+        .is_some_and(|v| !crate::codex_client_versions::valid_version(v))
+    {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "enter a numeric Codex version like 1.2.3",
+        ));
+    }
+    let task = tokio::spawn(async move {
+        state
+            .registry
+            .set_codex_client_version(&id, version)
+            .await?;
+        let mut body = json!({"provider": id});
+        add_codex_version(&state, &id, &mut body);
+        Ok::<_, std::io::Error>(body)
+    });
+    match task.await {
+        Ok(Ok(body)) => Ok(Json(body)),
+        error => {
+            tracing::error!(?error, "could not save Codex client version");
+            Err(api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not save Codex client version",
+            ))
+        }
+    }
 }
 
 /// `GET /api/codex/providers` — every `openai-codex` upstream and whether it is
@@ -515,13 +571,15 @@ pub async fn codex_providers(State(state): State<AppState>) -> Json<Value> {
             codex_oauth::CodexStatus::LoggedIn { expires_at_ms } => (true, Some(expires_at_ms)),
             codex_oauth::CodexStatus::LoggedOut => (false, None),
         };
-        providers.push(json!({
+        let mut provider = json!({
             "id": id,
             "logged_in": logged_in,
             "expires_at_ms": expires_at_ms,
             "state_path": manager.state_path().display().to_string(),
             "state_file": state_file_json(manager.state_path()),
-        }));
+        });
+        add_codex_version(&state, id, &mut provider);
+        providers.push(provider);
     }
     Json(json!({"providers": providers}))
 }

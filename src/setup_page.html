@@ -33,7 +33,7 @@
 </head>
 <body>
 <h1>aiproxy Setup</h1>
-<p class="sub">Connect a ChatGPT (Codex) subscription. Nothing is stored outside the proxy's config directory.</p>
+<p class="sub">Connect a ChatGPT (Codex) subscription and configure its model discovery.</p>
 <div id="cards">Loading...</div>
 <script>
 const provider = new URLSearchParams(location.search).get('provider') || '';
@@ -105,9 +105,77 @@ function renderPicker() {
     '</div>';
 }
 
+let versionSettings;
+let versionMessage = '';
+let versionBusy = false;
+let statusRequest = 0;
+
+function renderVersion(card) {
+  if (!versionSettings) return;
+  let form = document.getElementById('version-form');
+  if (!form) {
+    form = document.createElement('form');
+    form.id = 'version-form';
+    form.className = 'msg';
+    form.innerHTML = '<label for="client-version">Codex client version</label>' +
+      '<input type="text" id="client-version" autocomplete="off" required maxlength="32">' +
+      '<div class="row"><button id="save-client-version">Save</button>' +
+      '<button type="button" id="clear-client-version" class="secondary">Clear override</button></div>' +
+      '<p class="msg" id="version-result" role="status"></p>';
+    form.onsubmit = e => { e.preventDefault(); saveVersion(false); };
+    form.querySelector('#clear-client-version').onclick = () => saveVersion(true);
+    card.append(form);
+  }
+  syncVersion(form);
+}
+
+function syncVersion(form, reset = false) {
+  const input = form.querySelector('#client-version');
+  const edited = input.value !== input.defaultValue;
+  const value = input.value;
+  input.defaultValue = versionSettings.client_version;
+  input.value = edited && !reset ? value : input.defaultValue;
+  input.disabled = versionBusy;
+  form.querySelector('#save-client-version').disabled = versionBusy;
+  form.querySelector('#clear-client-version').disabled = versionBusy || !versionSettings.client_version_override;
+  const result = form.querySelector('#version-result');
+  const error = versionSettings.discovery_error;
+  result.textContent = [versionMessage, error && 'Model refresh failed: ' + error].filter(Boolean).join(' ');
+  result.classList.toggle('bad', !!error);
+}
+
+async function saveVersion(clear) {
+  if (versionBusy) return;
+  const form = document.getElementById('version-form');
+  const value = form.querySelector('#client-version').value.trim();
+  versionBusy = true;
+  ++statusRequest;
+  versionMessage = 'Saving…';
+  syncVersion(form);
+  let saved = false;
+  try {
+    const r = await fetch('/api/codex/client-version', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ provider: versionSettings.provider, client_version: clear ? null : value })
+    });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.error?.message || 'HTTP ' + r.status);
+    versionSettings = data;
+    versionMessage = clear ? 'Override cleared.' : 'Version saved.';
+    saved = true;
+  } catch (e) {
+    versionMessage = 'Could not save: ' + e.message;
+  } finally {
+    versionBusy = false;
+    syncVersion(form, saved);
+  }
+}
+
 function render(s) {
   const el = document.getElementById('cards');
   const name = s.provider || 'openai-codex';
+  if (s.client_version != null && !versionBusy) versionSettings = s;
   // Same status as last time: leave the DOM (and the user's typing) alone.
   const key = JSON.stringify(s);
   if (key === lastKey && el.querySelector('.card')) return;
@@ -147,7 +215,13 @@ function render(s) {
       '<p class="msg">Browser login opens auth.openai.com and returns to localhost:1455. Device code is for headless or remote proxies.</p>';
     clearInterval(timer); timer = null;
   }
+  const versionForm = el.querySelector('#version-form');
+  const versionFocused = versionForm?.contains(document.activeElement) && document.activeElement.id === 'client-version';
   el.innerHTML = '<div class="card"><h2>' + name + '</h2>' + body + creds(s) + '</div>';
+  const card = el.querySelector('.card');
+  if (versionForm) card.append(versionForm);
+  renderVersion(card);
+  if (versionFocused) versionForm.querySelector('#client-version').focus();
   // Restore what the user was doing before the card was replaced.
   const box = document.getElementById('paste');
   if (box) {
@@ -160,8 +234,14 @@ function render(s) {
 }
 
 async function refresh() {
-  try { render(await get('/api/codex/status')); }
-  catch (e) { fail(e.message); }
+  if (versionBusy) return;
+  const request = ++statusRequest;
+  try {
+    const s = await get('/api/codex/status');
+    if (request === statusRequest) render(s);
+  } catch (e) {
+    if (request === statusRequest) fail(e.message);
+  }
 }
 async function start(fresh, device) {
   try { render(await post('/api/codex/start', { fresh: !!fresh, method: device ? 'device' : 'browser' })); }

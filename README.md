@@ -242,7 +242,14 @@ model-refresh tick. Offered entries are the ones the picker itself shows:
 *not* applied — applying it is what silently dropped the subscription-only models).
 Hidden entries such as `codex-auto-review` are skipped. A
 `models:` list is optional; when present it is the fallback if the probe cannot answer
-(logged out, offline, upstream error). Without either, the catalog stays empty until login.
+and no previous catalog exists. Without either, the catalog stays empty until login.
+- **Codex client version** — edit it in the subscription card on `/setup`. Save or clear
+  it to refresh only that subscription without restarting or signing in again. The
+  effective version appears in its `/models` heading. A failed probe keeps the previous
+  list and reports the error. A static list is not re-probed. Save overrides YAML,
+  `AIPROXY_CODEX_CLIENT_VERSION`, and the built-in default; Clear restores that chain.
+  Overrides live in `aiproxy-codex-client-versions.json` (`AIPROXY_RUNTIME_DIR` →
+  existing `/runtime` → the config file's directory), separate from OAuth tokens.
 - Not logged in yet? Requests fail `502` with a hint to open `/setup`.
 
 **Where the login is stored.** `{state-dir}/openai-codex-oauth-{name}.json`, mode `0600`,
