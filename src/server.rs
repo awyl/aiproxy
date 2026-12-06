@@ -268,24 +268,23 @@ pub async fn build_with_options(
         }
     });
 
-    // MCP backend cache: one backend session per server, shared by the
-    // per-server /mcp/<name> routes and the /mcp multiplexer.
-    let mcp_cache = crate::mcp::BackendCache::default();
+    let mcp_path = crate::aliases::runtime_state_path(&config_path, "aiproxy-mcp-servers.json");
+    let mcp_registry = Arc::new(
+        crate::mcp_registry::McpRegistry::open(&config.mcp, mcp_path.clone())
+            .map_err(|e| ServerError::Mcp(format!("state {}: {e}", mcp_path.display())))?,
+    );
     let mcp_router = crate::mcp::mcp_router(
-        &config.mcp.servers,
-        &token,
+        mcp_registry.clone(),
+        token.clone(),
         &host,
         &config.mcp.allowed_hosts,
-        &mcp_cache,
-    )
-    .map_err(ServerError::Mcp)?;
+    );
 
     let draft_tokens = crate::skills_mcp::DraftTokens::default();
     // MCP multiplexer: single /mcp endpoint aggregating all servers
     let multiplex_state = crate::mcp_multiplexer::McpMultiplexState {
-        servers: config.mcp.servers.clone(),
+        registry: mcp_registry.clone(),
         global_token: token.clone(),
-        cache: mcp_cache,
         skills: Some(crate::skills_mcp::Handler(
             skills.clone(),
             draft_tokens.clone(),
@@ -305,6 +304,12 @@ pub async fn build_with_options(
             .route("/models", get(crate::pages::models_page))
             .route("/aliases", get(crate::aliases::aliases_page))
             .route("/setup", get(crate::setup::setup_page))
+            .route(
+                "/mcp",
+                get(|| async {
+                    crate::pages::with_page_frame(include_str!("mcp_page.html"), "/mcp")
+                }),
+            )
             .route(
                 "/skills",
                 get(|| async {
@@ -334,6 +339,7 @@ pub async fn build_with_options(
                 ),
         )
         .with_state(state.clone());
+    let mcp_admin_api = dashboard.api(crate::mcp_admin::router(mcp_registry));
     let hosts = crate::mcp::mcp_allowed_hosts(&host, &config.mcp.allowed_hosts);
     let skill_admin_api = dashboard.api(crate::skills_api::router(
         skills.clone(),
@@ -349,9 +355,10 @@ pub async fn build_with_options(
         .route("/healthz", get(|| async { "ok" }))
         .merge(openai_router_with_subs(token.clone(), &subscription_values))
         .merge(anthropic_router_with_subs(token, &subscription_values))
+        .with_state(state)
         .merge(mcp_router)
         .merge(multiplex_router)
-        .with_state(state)
+        .merge(mcp_admin_api)
         .merge(dashboard_pages)
         .merge(dashboard_api)
         .merge(skill_admin_api)

@@ -226,6 +226,7 @@ pub(crate) fn with_page_frame(html: &'static str, active_path: &str) -> Html<Str
         ("/aliases", "Aliases"),
         ("/setup", "Setup"),
         ("/skills", "Skills"),
+        ("/mcp", "MCP"),
     ]
     .iter()
     .map(|(path, label)| {

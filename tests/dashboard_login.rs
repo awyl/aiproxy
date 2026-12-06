@@ -51,7 +51,7 @@ async fn one_login_protects_all_pages_and_management_and_sign_out_revokes_it() {
         setup.headers()[header::LOCATION],
         "/dashboard/login?next=%2Fsetup%3Fprovider%3Dopenai-codex%253Dalice"
     );
-    let pages = ["/usage", "/models", "/aliases", "/setup", "/skills"];
+    let pages = ["/usage", "/models", "/aliases", "/setup", "/skills", "/mcp"];
     for page in pages {
         let res = send(&app, "GET", page, &[], "").await;
         assert_eq!(res.status(), 303, "{page} must require dashboard login");
@@ -61,9 +61,20 @@ async fn one_login_protects_all_pages_and_management_and_sign_out_revokes_it() {
                 .unwrap()
                 .starts_with("/dashboard/login")
         );
+        if page == "/mcp" {
+            assert_eq!(
+                res.headers()[header::LOCATION],
+                "/dashboard/login?next=%2Fmcp"
+            );
+        }
     }
     for (method, path) in [
         ("GET", "/api/models"),
+        ("GET", "/api/mcp/servers"),
+        ("POST", "/api/mcp/servers"),
+        ("POST", "/api/mcp/servers/custom/start"),
+        ("POST", "/api/mcp/servers/custom/stop"),
+        ("DELETE", "/api/mcp/servers/custom"),
         ("GET", "/api/aliases"),
         ("GET", "/api/codex/providers"),
         ("GET", "/api/codex/status"),
@@ -79,6 +90,19 @@ async fn one_login_protects_all_pages_and_management_and_sign_out_revokes_it() {
             "{path}"
         );
     }
+    let protocol = send(
+        &app,
+        "POST",
+        "/mcp",
+        &[("content-type", "application/json")],
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#,
+    )
+    .await;
+    assert_eq!(protocol.status(), 200);
+    assert!(
+        String::from_utf8_lossy(&to_bytes(protocol.into_body(), 1_000_000).await.unwrap())
+            .contains("protocolVersion")
+    );
     let form = [
         ("content-type", "application/x-www-form-urlencoded"),
         ("origin", "https://proxy.test"),
@@ -111,12 +135,28 @@ async fn one_login_protects_all_pages_and_management_and_sign_out_revokes_it() {
     }
     assert!(!set.contains("fixture-global-secret"));
     let cookie = set.split(';').next().unwrap();
+    let create = r#"{"name":"remote","url":"http://127.0.0.1:9/mcp"}"#;
+    for (origin, expected) in [("https://other.test", 403), ("https://proxy.test", 200)] {
+        let result = send(
+            &app,
+            "POST",
+            "/api/mcp/servers",
+            &[
+                ("cookie", cookie),
+                ("content-type", "application/json"),
+                ("origin", origin),
+            ],
+            create,
+        )
+        .await;
+        assert_eq!(result.status(), expected);
+    }
     for page in pages {
         let res = send(&app, "GET", page, &[("cookie", cookie)], "").await;
         assert_eq!(res.status(), 200, "{page}");
         let html = String::from_utf8(to_bytes(res.into_body(), 1_000_000).await.unwrap().to_vec())
             .unwrap();
-        assert!(!html.contains(r#"type="password""#), "{page}");
+        assert!(!html.contains(r#"action="/dashboard/login""#), "{page}");
         assert!(html.contains("Sign out"));
     }
     assert_eq!(

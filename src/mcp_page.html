@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>aiproxy — MCP</title>
+<style>
+body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 52rem; padding: 0 1rem; color: #111; }
+h1 { font-size: 1.4rem; }
+h2 { font-size: 1rem; margin: 0 0 .5rem; }
+p { margin: .4rem 0; overflow-wrap: anywhere; }
+.card { border: 1px solid #ddd; border-radius: .5rem; padding: 1rem; margin: .6rem 0; }
+.muted { color: #555; }
+.problem { color: #b42318; }
+.actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .6rem; }
+summary, button { cursor: pointer; }
+label { display: block; margin: .6rem 0; }
+input, select, textarea { display: block; box-sizing: border-box; max-width: 100%; font: inherit; }
+input, textarea { width: 24rem; }
+textarea { min-height: 3rem; }
+</style>
+</head>
+<body>
+<h1>MCP servers</h1>
+<p class="muted">Configured servers are read-only. Dashboard servers can be managed without restarting aiproxy.</p>
+<details class="card">
+  <summary>Add server</summary>
+  <form id="add-server">
+    <label>Name <input id="server-name" required maxlength="64" pattern="[A-Za-z0-9_\-]+" spellcheck="false"></label>
+    <label>Transport <select id="transport"><option value="http">Remote HTTP</option></select></label>
+    <section id="remote-fields">
+      <label>MCP URL <input id="server-url" type="url" placeholder="https://example.com/mcp" required></label>
+      <label>Upstream bearer token (optional) <input type="password" id="upstream-token" autocomplete="off"></label>
+    </section>
+    <section id="stdio-fields" hidden>
+      <p class="problem">This command runs on the gateway host with aiproxy’s permissions when started.</p>
+      <label>Command <input id="server-command" placeholder="npx" disabled required></label>
+      <label>Arguments (one per line) <textarea id="server-args"></textarea></label>
+      <label>Environment (KEY=value, one per line) <textarea id="server-env"></textarea></label>
+    </section>
+    <label>Client bearer token override (optional) <input type="password" id="client-token" autocomplete="off"></label>
+    <button type="submit" disabled>Save stopped</button>
+    <p class="problem" id="add-error" role="status"></p>
+  </form>
+</details>
+<button id="refresh" type="button">Refresh status</button>
+<p id="page-error" class="problem" role="status"></p>
+<div id="servers"></div>
+<script>
+const byId = id => document.getElementById(id);
+const api = '/api/mcp/servers';
+const statuses = { connected:'Connected', connecting:'Connecting', disconnected:'Not connected', stopped:'Stopped', error:'Error', blocked:'Blocked' };
+const field = id => byId(id).value;
+const form = byId('add-server');
+let busy = false;
+
+async function request(path = '', method = 'GET', body) {
+  const options = { method };
+  if (body) {
+    options.headers = {'content-type':'application/json'};
+    options.body = JSON.stringify(body);
+  }
+  const response = await fetch(api + path, options);
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(result.error?.message || 'Request failed (HTTP ' + response.status + ').');
+  return result;
+}
+
+function node(tag, text, className) {
+  const el = document.createElement(tag);
+  el.textContent = text;
+  if (className) el.className = className;
+  return el;
+}
+
+function setTransport() {
+  const stdio = field('transport') === 'stdio';
+  byId('stdio-fields').hidden = !stdio;
+  byId('remote-fields').hidden = stdio;
+  byId('server-url').disabled = stdio;
+  byId('server-command').disabled = !stdio;
+}
+
+function card(server) {
+  const el = node('section', '', 'card');
+  el.dataset.server = server.name;
+  const path = '/mcp/' + encodeURIComponent(server.name);
+  el.append(
+    node('h2', server.name),
+    node('p', (server.source === 'yaml' ? 'YAML · Read-only' : 'Dashboard') + ' · ' + (server.transport === 'stdio' ? 'Local stdio' : 'Remote HTTP')),
+    node('p', path + (server.endpoint ? ' → ' + server.endpoint : ''), 'muted'),
+    node('p', statuses[server.status] || server.status),
+  );
+  const problem = node('p', server.problem || '', 'problem');
+  problem.setAttribute('role', 'status');
+  el.append(problem);
+  if (server.source === 'yaml') return el;
+  const buttons = node('div', '', 'actions');
+  for (const [action, label] of [
+    ...(server.status === 'blocked' ? [] : [
+      ...(!server.enabled || server.status === 'error' || server.status === 'disconnected' ? [['start', server.enabled ? 'Retry connection' : 'Start']] : []),
+      ...(server.enabled ? [['stop', 'Stop']] : []),
+    ]),
+    ['delete', 'Delete'],
+  ]) {
+    const button = node('button', label);
+    button.type = 'button';
+    button.dataset.action = action;
+    button.onclick = () => update(async () => {
+      if (action === 'delete' && !confirm('Delete MCP server "' + server.name + '"?')) return;
+      const name = '/' + encodeURIComponent(server.name);
+      await request(action === 'delete' ? name : name + '/' + action, action === 'delete' ? 'DELETE' : 'POST');
+      await load();
+    }, problem);
+    buttons.append(button);
+  }
+  el.append(buttons);
+  return el;
+}
+
+async function load() {
+  const data = await request();
+  if (data.allow_stdio && !byId('transport').querySelector('[value=stdio]')) {
+    const option = node('option', 'Local stdio');
+    option.value = 'stdio';
+    byId('transport').append(option);
+  }
+  const servers = data.servers;
+  byId('servers').replaceChildren(...(servers.length ? servers.map(card) : [node('p', 'No MCP servers.', 'muted')]));
+}
+
+async function update(action, error) {
+  if (busy) return;
+  busy = true;
+  form.querySelector('button').disabled = true;
+  byId('servers').querySelectorAll('button').forEach(b => { b.disabled = true; });
+  byId('refresh').disabled = true;
+  try { await action(); }
+  catch (e) { error.textContent = e.message; }
+  finally {
+    busy = false;
+    form.querySelector('button').disabled = false;
+    byId('servers').querySelectorAll('button').forEach(b => { b.disabled = false; });
+    byId('refresh').disabled = false;
+  }
+}
+
+byId('transport').onchange = setTransport;
+byId('refresh').onclick = () => update(async () => {
+  byId('page-error').textContent = '';
+  await load();
+}, byId('page-error'));
+form.onsubmit = e => {
+  e.preventDefault();
+  update(async () => {
+    byId('add-error').textContent = '';
+    const body = { name: field('server-name').trim() };
+    if (field('client-token')) body.token = field('client-token');
+    if (field('transport') === 'stdio') {
+      body.command = field('server-command');
+      body.args = field('server-args').split(/\r?\n/).filter(line => line.length);
+      body.env = Object.fromEntries(field('server-env').split(/\r?\n/).filter(line => line.length).map(line => {
+        const i = line.indexOf('=');
+        if (i < 1) throw new Error('Use KEY=value for each environment variable.');
+        return [line.slice(0, i), line.slice(i + 1)];
+      }));
+    } else {
+      body.url = field('server-url').trim();
+      if (field('upstream-token')) body.upstream_token = field('upstream-token');
+    }
+    await request('', 'POST', body);
+    form.reset();
+    setTransport();
+    await load();
+  }, byId('add-error'));
+};
+update(load, byId('page-error'));
+</script>
+</body>
+</html>

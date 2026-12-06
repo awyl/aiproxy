@@ -4,10 +4,15 @@ All notable changes to aiproxy will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.8.0] - 2026-12-06
 
 ### Added
+- MCP dashboard: inspect YAML-defined servers and manage persistent dashboard-added servers live. Dashboard-added local commands require explicit YAML opt-in.
 - Set or clear a Codex account's model discovery client version in `/setup` without restarting. `/models` shows the effective version and retains the last working catalog when discovery fails.
+
+### Changed
+- Skill cards show the published revision inline and link to the pinned GitHub source. Page-wide controls appear above the skill list.
+- The Pi extension accepts HTTP for skills on the explicitly configured global gateway.
 
 ## [0.7.1] - 2026-12-05
 

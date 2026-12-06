@@ -46,6 +46,12 @@ impl ServerHandler for EchoServer {
             .and_then(|a| a.get("input"))
             .and_then(Value::as_str)
             .unwrap_or("");
+        if input == "fixture-block"
+            && let Some(path) = std::env::var_os("ECHO_MCP_BARRIER")
+        {
+            std::fs::write(path, "started").unwrap();
+            std::future::pending::<()>().await;
+        }
         let result = CallToolResult::success(vec![ContentBlock::text(
             json!({"echoed": input}).to_string(),
         )]);
@@ -55,6 +61,9 @@ impl ServerHandler for EchoServer {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(path) = std::env::var_os("ECHO_MCP_PID") {
+        std::fs::write(path, std::process::id().to_string())?;
+    }
     let running = serve_server(EchoServer, rmcp::transport::stdio()).await?;
     tracing::info!("echo mcp server ready");
     // keep the process alive; RunningService's background tasks serve the client

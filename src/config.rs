@@ -214,6 +214,9 @@ impl McpServerConfig {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct McpConfig {
+    /// Allow dashboard operators to run stdio commands on the gateway host.
+    #[serde(default)]
+    pub allow_dashboard_stdio: bool,
     #[serde(default)]
     pub servers: Vec<McpServerConfig>,
     /// Hosts allowed by the streamable-HTTP server's DNS rebinding protection.

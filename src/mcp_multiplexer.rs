@@ -1,9 +1,9 @@
 // ── MCP multiplexer: aggregate multiple backends under /mcp ────────────────
 
-use crate::config::McpServerConfig;
 use crate::mcp::{
-    BackendCache, McpServerEntry, check_server_auth, parse_mcp_servers_header, resolve_check_token,
+    McpServerEntry, check_server_auth, parse_mcp_servers_header, resolve_check_token,
 };
+use crate::mcp_registry::McpRegistry;
 use axum::Router;
 use axum::extract::{Json, State};
 use axum::http::HeaderMap;
@@ -11,14 +11,13 @@ use axum::http::{HeaderName, StatusCode};
 use axum::response::IntoResponse;
 use rmcp::model::CallToolRequestParams;
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 /// Shared state for the multiplexed /mcp endpoint.
 #[derive(Clone)]
 pub struct McpMultiplexState {
-    pub servers: Vec<McpServerConfig>,
+    pub(crate) registry: Arc<McpRegistry>,
     pub global_token: Option<String>,
-    /// Same cache the per-server `/mcp/<name>` routes use: one backend per server.
-    pub cache: BackendCache,
     pub(crate) skills: Option<crate::skills_mcp::Handler>,
 }
 
@@ -53,10 +52,12 @@ async fn mcp_multiplex_handler(
             parse_mcp_servers_header(s)
         }
         None => state
-            .servers
-            .iter()
-            .map(|s| McpServerEntry {
-                name: s.name.clone(),
+            .registry
+            .entries()
+            .into_iter()
+            .filter(|entry| entry.enabled())
+            .map(|entry| McpServerEntry {
+                name: entry.cfg.name.clone(),
                 token: None,
             })
             .chain(state.skills.iter().map(|_| McpServerEntry {
@@ -73,16 +74,18 @@ async fn mcp_multiplex_handler(
         .filter(|_| entries.iter().any(|entry| entry.name == "skills"));
 
     // Resolve which servers the client has access to
-    let mut matched: Vec<&McpServerConfig> = Vec::new();
-    for entry in &entries {
-        if let Some(server) = state.servers.iter().find(|s| s.name == entry.name) {
+    let matched: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| {
+            let server = state.registry.find(&entry.name)?;
             let check_token = resolve_check_token(entry, auth_token.as_deref());
-            let effective = server.effective_token(&state.global_token);
-            if check_server_auth(check_token.as_deref(), &effective) {
-                matched.push(server);
+            let effective = server.cfg.effective_token(&state.global_token);
+            if !check_server_auth(check_token.as_deref(), &effective) {
+                return None;
             }
-        }
-    }
+            Some((&entry.name, server.lease()?))
+        })
+        .collect();
 
     // Dispatch MCP request
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
@@ -102,21 +105,11 @@ async fn mcp_multiplex_handler(
             if skills.is_some() {
                 instructions.push(format!("## skills\n{}", crate::skills_mcp::INSTRUCTIONS));
             }
-            for server in &matched {
-                let slot = match state.cache.ensure(server).await {
-                    Ok(slot) => slot,
-                    Err(e) => {
-                        tracing::warn!(server = %server.name, "connect failed: {e}");
-                        continue;
-                    }
-                };
-                let guard = slot.lock().await;
-                if let Some(text) = guard
-                    .as_ref()
-                    .and_then(|b| b.instructions.as_deref())
-                    .filter(|text| !text.trim().is_empty())
+            for (name, lease) in &matched {
+                if let Ok(Some(text)) = lease.instructions().await
+                    && !text.trim().is_empty()
                 {
-                    instructions.push(format!("## {}\n{text}", server.name));
+                    instructions.push(format!("## {name}\n{text}"));
                 }
             }
             if !instructions.is_empty() {
@@ -135,35 +128,14 @@ async fn mcp_multiplex_handler(
                     }));
                 }
             }
-            for server in &matched {
-                // Shared cache: same backend session the /mcp/<name> route uses.
-                let slot = match state.cache.ensure(server).await {
-                    Ok(slot) => slot,
-                    Err(e) => {
-                        tracing::warn!(server = %server.name, "connect failed: {e}");
-                        continue;
-                    }
-                };
-                let mut guard = slot.lock().await;
-                let Some(b) = guard.as_mut() else {
-                    continue;
-                };
-                match b.client.list_tools(None).await {
-                    Ok(result) => {
-                        for tool in result.tools {
-                            let prefixed = format!("{}__{}", server.name, tool.name);
-                            all_tools.push(json!({
-                                "name": prefixed,
-                                "description": tool.description,
-                                "inputSchema": tool.input_schema,
-                            }));
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            server = %server.name,
-                            "list_tools failed: {e}"
-                        );
+            for (name, lease) in &matched {
+                if let Ok(result) = lease.list_tools().await {
+                    for tool in result.tools {
+                        all_tools.push(json!({
+                            "name": format!("{name}__{}", tool.name),
+                            "description": tool.description,
+                            "inputSchema": tool.input_schema,
+                        }));
                     }
                 }
             }
@@ -202,33 +174,19 @@ async fn mcp_multiplex_handler(
                 return jsonrpc_response(id, &serde_json::to_value(result).unwrap());
             }
 
-            // Find the server
-            let server = match matched.iter().find(|s| s.name == prefix) {
-                Some(s) => *s,
-                None => {
-                    return jsonrpc_error(
-                        id,
-                        -32602,
-                        &format!("no access to server '{prefix}' (check X-MCP-Servers header)"),
-                    );
-                }
-            };
-
-            // Route to backend via the shared cache (same session as /mcp/<name>).
-            let slot = match state.cache.ensure(server).await {
-                Ok(slot) => slot,
-                Err(e) => return jsonrpc_error(id, -32603, &format!("connect failed: {e}")),
-            };
-            let mut guard = slot.lock().await;
-            let Some(b) = guard.as_mut() else {
-                return jsonrpc_error(id, -32603, "backend not connected");
+            let Some((_, lease)) = matched.iter().find(|(name, _)| name.as_str() == prefix) else {
+                return jsonrpc_error(
+                    id,
+                    -32602,
+                    &format!("no access to server '{prefix}' (check X-MCP-Servers header)"),
+                );
             };
             let arguments = params.get("arguments").and_then(Value::as_object).cloned();
             let mut call_params = CallToolRequestParams::new(real_name.to_string());
             if let Some(args) = arguments {
                 call_params = call_params.with_arguments(args);
             }
-            match b.client.call_tool(call_params).await {
+            match lease.call_tool(call_params).await {
                 Ok(call_result) => {
                     let val = serde_json::to_value(&call_result).unwrap_or(json!({}));
                     jsonrpc_response(id, &val)
@@ -265,11 +223,18 @@ mod tests {
     use axum::http::Request;
     use tower::ServiceExt;
 
+    use crate::config::{McpConfig, McpServerConfig};
+
     fn test_state(servers: Vec<McpServerConfig>, token: Option<String>) -> McpMultiplexState {
         McpMultiplexState {
-            servers,
+            registry: Arc::new(McpRegistry::new(
+                &McpConfig {
+                    servers,
+                    ..Default::default()
+                },
+                Default::default(),
+            )),
             global_token: token,
-            cache: BackendCache::default(),
             skills: None,
         }
     }

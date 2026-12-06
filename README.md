@@ -342,6 +342,22 @@ mcp:
 
 Clients connect at `http://<host>:8080/mcp/<name>` with the appropriate bearer token. The backend connects during initialize; its instructions are included in the initialize result.
 
+### MCP dashboard
+
+Open **MCP** in the dashboard to inspect YAML-defined servers and add remote
+HTTP(S) MCP servers. YAML entries are read-only. Save adds a stopped server;
+Start connects and probes its tools, Stop disconnects it and blocks new calls,
+and Delete removes dashboard-owned entries. Stop never shuts down a remote
+server. Refresh status to see the latest connection or error. Clients with a
+cached tool list may need to refresh it after changes.
+
+Dashboard entries and enabled state persist in `aiproxy-mcp-servers.json` in
+the runtime directory. Mount that directory to survive container replacement.
+YAML is unchanged. The global dashboard token is an admin credential; do not
+give it to untrusted MCP clients. Set `mcp.allow_dashboard_stdio: true` in YAML
+only if dashboard administrators should be able to execute commands with
+aiproxy’s permissions on the gateway host.
+
 ### MCP multiplexer
 
 A single `/mcp` endpoint aggregates multiple MCP servers. Use the `X-MCP-Servers` header to select which servers to include and authenticate per-server:

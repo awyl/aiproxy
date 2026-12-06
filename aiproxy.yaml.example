@@ -146,6 +146,7 @@ upstreams:
     discover: true
 
 mcp:
+  # allow_dashboard_stdio: true  # permits dashboard admins to run commands as aiproxy
   servers:
     # stdio backend: proxy spawns the child and re-exposes it at /mcp/filesystem
     - name: filesystem

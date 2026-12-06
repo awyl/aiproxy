@@ -89,7 +89,7 @@ fn return_path(path: &str) -> &str {
         .as_ref()
         .map(|p| p.path())
     {
-        Some("/usage" | "/models" | "/aliases" | "/setup" | "/skills") => path,
+        Some("/usage" | "/models" | "/aliases" | "/setup" | "/skills" | "/mcp") => path,
         _ => "/usage",
     }
 }

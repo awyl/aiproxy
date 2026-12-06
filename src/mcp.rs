@@ -1,74 +1,29 @@
-//! MCP hosting: one streamable-HTTP endpoint per configured server at
-//! `/mcp/<name>`, each backed by a `ProxyHandler` that forwards `tools/list`
-//! and `tools/call` to a backend (stdio child or remote streamable-HTTP server).
-//! Connect on initialize or first tool request. Reconnect on failure: a failed backend call
-//! drops the cached handle; the next request reconnects.
+//! Streamable HTTP MCP endpoints backed by the shared runtime registry.
 
-use crate::api::AppState;
-use crate::auth::apply_auth;
-use crate::config::McpServerConfig;
-use axum::Router;
+use crate::mcp_registry::{Entry, McpRegistry};
+use axum::{
+    Router,
+    extract::{Path, Request},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::any,
+};
 use rmcp::model::*;
-use rmcp::service::RunningService;
-use rmcp::service::{RequestContext, RoleServer};
+use rmcp::service::{RequestContext, RoleServer, RunningService};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
 use rmcp::{ErrorData, ServerHandler};
-use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::process::Command;
-use tokio::sync::Mutex;
 
-#[derive(Debug)]
-pub struct Backend {
+pub(crate) struct Backend {
     pub client: RunningService<rmcp::RoleClient, ClientInfo>,
-    pub instructions: Option<String>,
 }
 
-/// One lazily-connected backend handle, shared by every route serving a server.
-/// Dropped (→ reconnect on next use) only on failure; never on idle.
-pub type BackendSlot = Arc<Mutex<Option<Backend>>>;
-
-/// Process-wide backend cache keyed by server name. Built once in `server.rs`
-/// and shared by the per-server `/mcp/<name>` routes and the `/mcp` multiplexer
-/// so each configured server has exactly one backend session.
-#[derive(Debug, Clone, Default)]
-pub struct BackendCache {
-    inner: Arc<std::sync::Mutex<HashMap<String, BackendSlot>>>,
-}
-
-impl BackendCache {
-    /// Return the shared slot for `name`, creating it empty on first use.
-    /// Sync-safe (also callable from non-async factories): the critical
-    /// section only does a HashMap lookup/insert, never I/O. The slots
-    /// themselves stay async (`tokio::sync::Mutex`) for the connect path.
-    pub fn slot(&self, name: &str) -> BackendSlot {
-        let mut inner = self.inner.lock().expect("BackendCache poisoned");
-        inner
-            .entry(name.to_string())
-            .or_insert_with(|| Arc::new(Mutex::new(None)))
-            .clone()
-    }
-
-    /// Return the shared slot for `cfg`, connecting first on cold start.
-    /// One call site for the lock-connect pattern both routers share.
-    pub async fn ensure(&self, cfg: &McpServerConfig) -> Result<BackendSlot, ErrorData> {
-        let slot = self.slot(&cfg.name);
-        {
-            let mut guard = slot.lock().await;
-            if guard.is_none() {
-                *guard = Some(connect_backend(cfg).await?);
-            }
-        }
-        Ok(slot)
-    }
-}
-
-/// Lazily connect a backend (stdio child or remote streamable-HTTP server).
-/// Shared by `ProxyHandler` and the multiplexer.
-pub(crate) async fn connect_backend(cfg: &McpServerConfig) -> Result<Backend, ErrorData> {
+pub(crate) async fn connect_backend(entry: &Entry) -> Result<Backend, ErrorData> {
+    let cfg = &entry.cfg;
     let info = ClientInfo::new(
         ClientCapabilities::default(),
         Implementation::new("aiproxy", env!("CARGO_PKG_VERSION")),
@@ -76,113 +31,91 @@ pub(crate) async fn connect_backend(cfg: &McpServerConfig) -> Result<Backend, Er
     let client = if let Some(cmd) = &cfg.command {
         let mut command = Command::new(cmd);
         command.args(&cfg.args).envs(&cfg.env);
-        // stderr -> null: children must not inherit the daemon's stderr
-        // (a long-lived child would otherwise hold the terminal pipe open).
         let transport = TokioChildProcess::builder(command)
             .stderr(std::process::Stdio::null())
             .spawn()
-            .map_err(|e| ErrorData::internal_error(format!("stdio spawn failed: {e}"), None))?
+            .map_err(|e| {
+                ErrorData::internal_error(format!("stdio launch failed ({})", e.kind()), None)
+            })?
             .0;
         rmcp::serve_client(info, transport)
             .await
-            .map_err(|e| ErrorData::internal_error(format!("stdio backend: {e}"), None))
+            .map_err(|_| ErrorData::internal_error("stdio MCP initialization failed", None))?
     } else if let Some(url) = &cfg.url {
         let config = StreamableHttpClientTransportConfig::with_uri(url.clone());
-        let config = match cfg.api_key() {
-            Some(k) => config.auth_header(k), // reqwest adds the "Bearer " prefix
+        let token = entry.upstream_token.clone().or_else(|| cfg.api_key());
+        let config = match token {
+            Some(key) => config.auth_header(key),
             None => config,
         };
         let transport = StreamableHttpClientTransport::from_config(config);
-        rmcp::serve_client(info, transport)
-            .await
-            .map_err(|e| ErrorData::internal_error(format!("remote backend: {e}"), None))
+        rmcp::serve_client(info, transport).await.map_err(|_| {
+            ErrorData::internal_error("remote MCP connection or initialization failed", None)
+        })?
     } else {
-        Err(ErrorData::invalid_params(
+        return Err(ErrorData::invalid_params(
             "server has neither command nor url",
             None,
-        ))
-    }?;
-    let instructions = client
-        .peer_info()
-        .and_then(|info| info.instructions.clone());
-    Ok(Backend {
-        client,
-        instructions,
-    })
+        ));
+    };
+    Ok(Backend { client })
 }
 
-pub fn mcp_router(
-    servers: &[McpServerConfig],
-    global_token: &Option<String>,
+pub(crate) fn mcp_router(
+    registry: Arc<McpRegistry>,
+    global_token: Option<String>,
     bind_host: &str,
     allowed_hosts: &[String],
-    cache: &BackendCache,
-) -> Result<Router<AppState>, String> {
-    let mut router = Router::<AppState>::new();
-    let allowed = mcp_allowed_hosts(bind_host, allowed_hosts);
-    for server in servers {
-        // Per-server auth: token_env > literal token > global fallback.
-        let effective_token = server.effective_token(global_token);
-
-        let name = server.clone();
-        let cache = cache.clone();
-        let mut server_config = StreamableHttpServerConfig::default();
-        server_config.allowed_hosts = allowed.clone();
-        // Stateless mode: no session IDs, no DNS-rebinding-like session lookup.
-        // Clients re-initialize on every connection instead of tracking session IDs,
-        // which avoids "Session not found" when SSE streams reconnect.
-        server_config.legacy_session_mode = false;
-        let service: StreamableHttpService<ProxyHandler, _> = StreamableHttpService::new(
-            move || Ok(ProxyHandler::new(name.clone(), &cache)),
-            LocalSessionManager::default().into(),
-            server_config,
-        );
-        let path = format!("/mcp/{}", server.name);
-        let mut server_router = Router::new().nest_service(path.as_str(), service);
-        // Wrap this server's routes with its own auth layer.
-        if let Some(tok) = effective_token {
-            server_router = apply_auth(server_router, crate::auth::auth_state(Some(tok), &[]));
-        }
-        router = router.merge(server_router);
-    }
-    Ok(router)
+) -> Router {
+    let allowed = Arc::new(mcp_allowed_hosts(bind_host, allowed_hosts));
+    Router::new().route(
+        "/mcp/{name}",
+        any(move |Path(name): Path<String>, req: Request| {
+            let (registry, allowed, token) =
+                (registry.clone(), allowed.clone(), global_token.clone());
+            async move { direct(registry, &allowed, token, &name, req).await }
+        }),
+    )
 }
 
-#[derive(Debug, Clone)]
-pub struct ProxyHandler {
-    cfg: McpServerConfig,
-    backend: BackendSlot,
-    instructions: Arc<std::sync::RwLock<Option<String>>>,
+async fn direct(
+    registry: Arc<McpRegistry>,
+    allowed: &[String],
+    token: Option<String>,
+    name: &str,
+    req: Request,
+) -> Response {
+    let Some(entry) = registry.find(name) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let provided = req
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    if !check_server_auth(provided, &entry.cfg.effective_token(&token)) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    let Some(lease) = entry.lease() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "MCP server is stopped").into_response();
+    };
+    let mut config = StreamableHttpServerConfig::default();
+    config.allowed_hosts = allowed.to_vec();
+    config.legacy_session_mode = false;
+    let service = StreamableHttpService::new(
+        move || Ok(ProxyHandler(lease.clone())),
+        LocalSessionManager::default().into(),
+        config,
+    );
+    service.handle(req).await.into_response()
 }
 
-impl ProxyHandler {
-    pub fn new(cfg: McpServerConfig, cache: &BackendCache) -> Self {
-        let backend = cache.slot(&cfg.name);
-        Self {
-            cfg,
-            backend,
-            instructions: Arc::default(),
-        }
-    }
-
-    async fn backend(&self) -> Result<tokio::sync::MutexGuard<'_, Option<Backend>>, ErrorData> {
-        let mut guard = self.backend.lock().await;
-        if guard.is_none() {
-            *guard = Some(connect_backend(&self.cfg).await?);
-        }
-        Ok(guard)
-    }
-}
+#[derive(Clone)]
+struct ProxyHandler(crate::mcp_registry::Lease);
 
 impl ServerHandler for ProxyHandler {
     fn get_info(&self) -> ServerInfo {
-        let mut info = ServerInfo::new(ServerCapabilities::builder().enable_tools().build());
-        info.instructions = self
-            .instructions
-            .read()
-            .expect("instructions lock poisoned")
-            .clone();
-        info
+        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
     }
 
     async fn initialize(
@@ -190,17 +123,9 @@ impl ServerHandler for ProxyHandler {
         request: InitializeRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<InitializeResult, ErrorData> {
-        {
-            let backend = self.backend().await?;
-            *self
-                .instructions
-                .write()
-                .expect("instructions lock poisoned") =
-                backend.as_ref().and_then(|b| b.instructions.clone());
-        }
-        // Mirror rmcp's default initialize, preserving protocol negotiation.
-        context.peer.set_peer_info(request.clone());
         let mut info = self.get_info();
+        info.instructions = self.0.instructions().await?;
+        context.peer.set_peer_info(request.clone());
         if self
             .supported_protocol_versions()
             .contains(&request.protocol_version)
@@ -215,25 +140,7 @@ impl ServerHandler for ProxyHandler {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        {
-            let mut guard = self.backend().await?;
-            let backend = guard.as_mut().expect("backend just connected");
-            match backend.client.list_tools(None).await {
-                Ok(result) => return Ok(result),
-                Err(e) => {
-                    tracing::warn!(server = %self.cfg.name, "backend list_tools failed: {e}; reconnecting");
-                    *guard = None;
-                }
-            }
-        }
-        // reconnect and retry once
-        let mut guard = self.backend().await?;
-        let backend = guard.as_mut().expect("backend just connected");
-        backend
-            .client
-            .list_tools(None)
-            .await
-            .map_err(|e| ErrorData::internal_error(format!("backend list_tools: {e}"), None))
+        self.0.list_tools().await
     }
 
     async fn call_tool(
@@ -241,25 +148,7 @@ impl ServerHandler for ProxyHandler {
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        {
-            let mut guard = self.backend().await?;
-            let backend = guard.as_mut().expect("backend just connected");
-            match backend.client.call_tool(request.clone()).await {
-                Ok(result) => return Ok(CallToolResponse::from(result)),
-                Err(e) => {
-                    tracing::warn!(server = %self.cfg.name, "backend call_tool failed: {e}; reconnecting");
-                    *guard = None;
-                }
-            }
-        }
-        let mut guard = self.backend().await?;
-        let backend = guard.as_mut().expect("backend just connected");
-        backend
-            .client
-            .call_tool(request)
-            .await
-            .map(CallToolResponse::from)
-            .map_err(|e| ErrorData::internal_error(format!("backend call_tool: {e}"), None))
+        self.0.call_tool(request).await.map(CallToolResponse::from)
     }
 }
 
@@ -310,7 +199,7 @@ pub fn check_server_auth(check_token: Option<&str>, effective_token: &Option<Str
         None => true,
         // Server requires token → check match
         Some(required) => match check_token {
-            Some(provided) => provided == required,
+            Some(provided) => crate::auth::constant_time_eq(provided, required),
             None => false,
         },
     }
@@ -423,15 +312,5 @@ mod multiplexer_tests {
     #[test]
     fn auth_required_no_token_denies() {
         assert!(!check_server_auth(None, &Some("secret".into())));
-    }
-
-    #[test]
-    fn backend_cache_returns_same_slot_per_server() {
-        let cache = BackendCache::default();
-        let a1 = cache.slot("echo");
-        let a2 = cache.slot("echo");
-        let b = cache.slot("other");
-        assert!(Arc::ptr_eq(&a1, &a2), "same server must share one slot");
-        assert!(!Arc::ptr_eq(&a1, &b), "different servers must not share");
     }
 }
