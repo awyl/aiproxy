@@ -4,6 +4,11 @@ All notable changes to aiproxy will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+- Expand MCP server cards to inspect live tools, instructions, and advertised capabilities without starting a server.
+
 ## [0.8.0] - 2026-12-06
 
 ### Added

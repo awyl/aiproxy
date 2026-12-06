@@ -349,7 +349,9 @@ HTTP(S) MCP servers. YAML entries are read-only. Save adds a stopped server;
 Start connects and probes its tools, Stop disconnects it and blocks new calls,
 and Delete removes dashboard-owned entries. Stop never shuts down a remote
 server. Refresh status to see the latest connection or error. Clients with a
-cached tool list may need to refresh it after changes.
+cached tool list may need to refresh it after changes. Expand **View details**
+on a live server to inspect its instructions, advertised capabilities, and tools
+with input schemas. Viewing details never starts a server or invokes a tool.
 
 Dashboard entries and enabled state persist in `aiproxy-mcp-servers.json` in
 the runtime directory. Mount that directory to survive container replacement.

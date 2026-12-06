@@ -12,6 +12,8 @@ p { margin: .4rem 0; overflow-wrap: anywhere; }
 .card { border: 1px solid #ddd; border-radius: .5rem; padding: 1rem; margin: .6rem 0; }
 .muted { color: #555; }
 .problem { color: #b42318; }
+.card details { margin-top: .6rem; }
+.card pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .6rem; }
 summary, button { cursor: pointer; }
 label { display: block; margin: .6rem 0; }
@@ -81,6 +83,43 @@ function setTransport() {
   byId('server-command').disabled = !stdio;
 }
 
+function detailPanel(server) {
+  const panel = node('details', '');
+  const content = node('div', '');
+  panel.append(node('summary', 'View details'), content);
+  panel.addEventListener('toggle', async () => {
+    if (!panel.open) return;
+    if (server.status === 'stopped' || server.status === 'blocked') {
+      content.textContent = server.problem || 'Start this server to view its details.';
+      return;
+    }
+    content.textContent = 'Loading details…';
+    try {
+      const data = await request('/' + encodeURIComponent(server.name) + '/details');
+      const advertised = node('details', '');
+      advertised.append(node('summary', 'Advertised capabilities'), node('pre', JSON.stringify(data.capabilities, null, 2)));
+      content.replaceChildren(
+        node('p', [data.server?.name, data.server?.version, data.protocolVersion && 'MCP ' + data.protocolVersion].filter(Boolean).join(' · ')),
+        advertised,
+        node('h3', 'Instructions'),
+        data.instructions ? node('pre', data.instructions) : node('p', 'No instructions reported.'),
+        node('h3', 'Tools (' + data.tools.length + ')'),
+      );
+      if (data.toolProblem) content.append(node('p', data.toolProblem, 'problem'));
+      for (const tool of data.tools) {
+        const schema = node('details', '');
+        schema.append(node('summary', 'Input schema'), node('pre', JSON.stringify(tool.inputSchema, null, 2)));
+        content.append(node('h4', tool.name));
+        if (tool.description) content.append(node('p', tool.description));
+        content.append(schema);
+      }
+    } catch (e) {
+      content.textContent = e.message;
+    }
+  });
+  return panel;
+}
+
 function card(server) {
   const el = node('section', '', 'card');
   el.dataset.server = server.name;
@@ -93,7 +132,7 @@ function card(server) {
   );
   const problem = node('p', server.problem || '', 'problem');
   problem.setAttribute('role', 'status');
-  el.append(problem);
+  el.append(problem, detailPanel(server));
   if (server.source === 'yaml') return el;
   const buttons = node('div', '', 'actions');
   for (const [action, label] of [

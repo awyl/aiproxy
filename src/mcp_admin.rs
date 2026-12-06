@@ -13,6 +13,7 @@ type ApiResult = Result<Json<Value>, (StatusCode, Json<Value>)>;
 pub(crate) fn router(registry: Arc<McpRegistry>) -> Router {
     Router::new()
         .route("/api/mcp/servers", get(list).post(add))
+        .route("/api/mcp/servers/{name}/details", get(details))
         .route("/api/mcp/servers/{name}/start", post(start))
         .route("/api/mcp/servers/{name}/stop", post(stop))
         .route("/api/mcp/servers/{name}", delete(remove))
@@ -89,6 +90,26 @@ async fn mutate(
 async fn list(State(registry): State<Arc<McpRegistry>>) -> Json<Value> {
     let servers: Vec<_> = registry.entries().iter().map(|entry| card(entry)).collect();
     Json(json!({"allow_stdio":registry.allow_stdio(),"servers":servers}))
+}
+
+async fn details(State(registry): State<Arc<McpRegistry>>, Path(name): Path<String>) -> ApiResult {
+    let entry = registry
+        .find(&name)
+        .ok_or_else(|| api_error(RegistryError::Missing))?;
+    fn unavailable(message: &str) -> (StatusCode, Json<Value>) {
+        (
+            StatusCode::CONFLICT,
+            Json(json!({"error":{"message":message}})),
+        )
+    }
+    let lease = entry
+        .lease()
+        .ok_or_else(|| unavailable("MCP server is stopped"))?;
+    lease
+        .details()
+        .await
+        .map(Json)
+        .map_err(|error| unavailable(error.message.as_ref()))
 }
 
 async fn add(

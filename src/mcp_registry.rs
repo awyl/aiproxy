@@ -366,7 +366,7 @@ impl Entry {
 }
 
 impl Lease {
-    async fn run<T, F, Fut>(&self, action: F) -> Result<T, rmcp::ErrorData>
+    async fn run<T, F, Fut>(&self, allow_connect: bool, action: F) -> Result<T, rmcp::ErrorData>
     where
         F: FnOnce(rmcp::Peer<rmcp::RoleClient>) -> Fut,
         Fut: std::future::Future<Output = Result<T, rmcp::ErrorData>> + Send,
@@ -380,6 +380,7 @@ impl Lease {
             value = async {
                 let peer = {
                     let mut slot = self.entry.backend.lock().await;
+                    if allow_connect {
                     if slot.as_ref().is_some_and(|backend| backend.client.is_transport_closed()) {
                         *slot = None;
                     }
@@ -389,7 +390,10 @@ impl Lease {
                         ).await.map_err(|_| rmcp::ErrorData::internal_error("MCP initialization timed out", None))??;
                         *slot = Some(backend);
                     }
-                    slot.as_ref().unwrap().client.peer().clone()
+                    }
+                    slot.as_ref().filter(|backend| !backend.client.is_transport_closed())
+                        .map(|backend| backend.client.peer().clone())
+                        .ok_or_else(|| rmcp::ErrorData::internal_error("No live MCP connection", None))?
                 };
                 action(peer).await
             } => value,
@@ -402,19 +406,63 @@ impl Lease {
                 None,
             ));
         }
-        *self.entry.problem.write().unwrap() = result.as_ref().err().map(|e| e.message.to_string());
+        if allow_connect {
+            *self.entry.problem.write().unwrap() =
+                result.as_ref().err().map(|e| e.message.to_string());
+        }
         result
     }
 
+    pub async fn details(&self) -> Result<serde_json::Value, rmcp::ErrorData> {
+        use rmcp::model::PaginatedRequestParams;
+        use serde_json::json;
+        self.run(false, |peer| async move {
+            let info = peer.peer_info()
+                .ok_or_else(|| rmcp::ErrorData::internal_error("No MCP initialization metadata", None))?;
+            let mut tools = Vec::new();
+            let mut problem = None;
+            if info.capabilities.tools.is_some() {
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+                let mut cursor = None;
+                // shortcut: bound dashboard inspection; add UI paging if catalogs exceed 16 pages.
+                for page in 0..16 {
+                    let params = cursor.take().map(|cursor| PaginatedRequestParams::default().with_cursor(Some(cursor)));
+                    match tokio::time::timeout_at(deadline, peer.list_tools(params)).await {
+                        Ok(Ok(result)) => {
+                            tools.extend(result.tools.into_iter().map(|tool| json!({
+                                "name": tool.name,
+                                "description": tool.description,
+                                "inputSchema": tool.input_schema,
+                            })));
+                            cursor = result.next_cursor;
+                            if cursor.is_none() { break; }
+                            if page == 15 { problem = Some("Only the first 16 pages of tools are shown."); }
+                        }
+                        Ok(Err(_)) => { problem = Some("MCP tool discovery failed."); break; }
+                        Err(_) => { problem = Some("MCP tool discovery timed out."); break; }
+                    }
+                }
+            }
+            Ok(json!({
+                "server": info.server_info.as_ref().map(|server| json!({"name": server.name, "version": server.version})),
+                "protocolVersion": info.protocol_version,
+                "capabilities": info.capabilities,
+                "instructions": info.instructions,
+                "tools": tools,
+                "toolProblem": problem,
+            }))
+        }).await
+    }
+
     pub async fn instructions(&self) -> Result<Option<String>, rmcp::ErrorData> {
-        self.run(
-            |peer| async move { Ok(peer.peer_info().and_then(|info| info.instructions.clone())) },
-        )
+        self.run(true, |peer| async move {
+            Ok(peer.peer_info().and_then(|info| info.instructions.clone()))
+        })
         .await
     }
 
     pub async fn list_tools(&self) -> Result<rmcp::model::ListToolsResult, rmcp::ErrorData> {
-        self.run(|peer| async move {
+        self.run(true, |peer| async move {
             tokio::time::timeout(std::time::Duration::from_secs(10), peer.list_tools(None))
                 .await
                 .map_err(|_| rmcp::ErrorData::internal_error("MCP tool discovery timed out", None))?
@@ -427,7 +475,7 @@ impl Lease {
         &self,
         request: rmcp::model::CallToolRequestParams,
     ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
-        self.run(|peer| async move {
+        self.run(true, |peer| async move {
             peer.call_tool(request)
                 .await
                 .map_err(|_| rmcp::ErrorData::internal_error("MCP tool call failed", None))

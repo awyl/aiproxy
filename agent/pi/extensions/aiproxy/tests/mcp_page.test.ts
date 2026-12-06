@@ -56,3 +56,37 @@ it("keeps YAML read-only and shows custom lifecycle failures inside the card", a
     ]);
   } finally { dom.window.close(); }
 });
+
+it("loads server details on demand and renders remote text safely within the YAML card", async () => {
+  const calls: string[] = [];
+  const dom = new JSDOM(html, {
+    url: "https://example.test/mcp", runScripts: "dangerously",
+    beforeParse(window) {
+      window.fetch = (async (input: RequestInfo | URL) => {
+        const path = String(input);
+        calls.push(path);
+        return Response.json(path.endsWith("/details") ? {
+          server: { name: "Example MCP", version: "1.2.3" },
+          instructions: "<img src=x onerror=alert(1)>",
+          capabilities: { tools: {} },
+          tools: [{ name: "lookup", description: "Find an item", inputSchema: {type: "object"} }],
+        } : { servers: [{name: "demo", source: "yaml", status: "connected", enabled: true, transport: "http"}] });
+      }) as typeof window.fetch;
+    },
+  });
+  const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(r => setTimeout(r, 0)); };
+  try {
+    await settle();
+    expect(calls).toEqual(["/api/mcp/servers"]);
+    const card = dom.window.document.querySelector('[data-server=demo]')!;
+    const summary = card.querySelector<HTMLElement>("summary")!;
+    expect(summary?.textContent).toBe("View details");
+    summary.click();
+    await settle();
+    expect(calls).toEqual(["/api/mcp/servers", "/api/mcp/servers/demo/details"]);
+    for (const text of ["Example MCP", "1.2.3", "lookup", "Find an item", "Input schema", '<img src=x onerror=alert(1)>']) {
+      expect(card.textContent).toContain(text);
+    }
+    expect(card.querySelector("img")).toBeNull();
+  } finally { dom.window.close(); }
+});

@@ -38,7 +38,25 @@ async fn managed_stdio_is_shared_and_stop_fences_in_flight_calls() {
     };
     let listing = || rpc("tools/list", json!({}));
     assert!(add().await.unwrap().status().is_success());
-    assert!(!pid_path.exists(), "saving must not launch");
+    let details_path = "/api/mcp/servers/custom/details";
+    assert_eq!(
+        client
+            .get(format!("{base}{details_path}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        request(reqwest::Method::GET, details_path)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    assert!(!pid_path.exists(), "viewing details must not launch");
     assert!(
         !listing()
             .await
@@ -50,6 +68,26 @@ async fn managed_stdio_is_shared_and_stop_fences_in_flight_calls() {
     );
     assert!(start().await.unwrap().status().is_success());
     let pid = std::fs::read_to_string(&pid_path).unwrap();
+    let details: Value = request(reqwest::Method::GET, details_path)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(details["instructions"], "Echo backend instructions.");
+    assert!(details["server"]["name"].is_string());
+    assert!(details["server"]["version"].is_string());
+    assert!(details["capabilities"]["tools"].is_object());
+    assert_eq!(details["tools"][0]["name"], "echo");
+    assert_eq!(
+        details["tools"][0]["inputSchema"]["properties"]["input"]["type"],
+        "string"
+    );
+    assert!(!details.to_string().contains("fixture-secret"));
+    assert_eq!(pid, std::fs::read_to_string(&pid_path).unwrap());
     assert!(
         listing()
             .await
