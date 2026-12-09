@@ -67,6 +67,7 @@ fn api_error(error: RegistryError) -> (StatusCode, Json<Value>) {
         RegistryError::Duplicate | RegistryError::Blocked(_) => StatusCode::CONFLICT,
         RegistryError::ReadOnly => StatusCode::FORBIDDEN,
         RegistryError::Missing => StatusCode::NOT_FOUND,
+        RegistryError::ShuttingDown => StatusCode::SERVICE_UNAVAILABLE,
         RegistryError::Store(ref cause) => {
             tracing::error!(%cause, "saving MCP registry failed");
             StatusCode::INTERNAL_SERVER_ERROR

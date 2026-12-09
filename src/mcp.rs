@@ -30,7 +30,8 @@ pub(crate) async fn connect_backend(entry: &Entry) -> Result<Backend, ErrorData>
     );
     let client = if let Some(cmd) = &cfg.command {
         let mut command = Command::new(cmd);
-        command.args(&cfg.args).envs(&cfg.env);
+        // If initialization is canceled before a backend is registered, still kill the child.
+        command.args(&cfg.args).envs(&cfg.env).kill_on_drop(true);
         let transport = TokioChildProcess::builder(command)
             .stderr(std::process::Stdio::null())
             .spawn()

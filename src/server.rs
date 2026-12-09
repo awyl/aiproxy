@@ -6,6 +6,7 @@ use crate::api::anthropic::anthropic_router_with_subs;
 use crate::api::openai::openai_router_with_subs;
 use crate::config::Config;
 use crate::discovery::ModelRegistry;
+use crate::mcp_registry::McpRegistry;
 use crate::providers::build_providers_with_versions;
 use axum::Router;
 use axum::routing::{get, post};
@@ -63,6 +64,16 @@ pub async fn build_with_options(
     port_override: Option<u16>,
     codex: CodexOptions,
 ) -> Result<(TcpListener, Router), ServerError> {
+    let (listener, app, _) = assemble(config, config_path, port_override, codex).await?;
+    Ok((listener, app))
+}
+
+async fn assemble(
+    config: Config,
+    config_path: std::path::PathBuf,
+    port_override: Option<u16>,
+    codex: CodexOptions,
+) -> Result<(TcpListener, Router, Arc<McpRegistry>), ServerError> {
     let (host, port) = config.bind_host_port()?;
     let port = port_override.unwrap_or(port);
     let path = crate::aliases::runtime_state_path(&config_path, "aiproxy-skills.json");
@@ -339,7 +350,7 @@ pub async fn build_with_options(
                 ),
         )
         .with_state(state.clone());
-    let mcp_admin_api = dashboard.api(crate::mcp_admin::router(mcp_registry));
+    let mcp_admin_api = dashboard.api(crate::mcp_admin::router(mcp_registry.clone()));
     let hosts = crate::mcp::mcp_allowed_hosts(&host, &config.mcp.allowed_hosts);
     let skill_admin_api = dashboard.api(crate::skills_api::router(
         skills.clone(),
@@ -365,7 +376,7 @@ pub async fn build_with_options(
         .merge(dashboard.routes())
         .merge(crate::skills_mcp::router(skills, draft_tokens, hosts));
     let listener = TcpListener::bind((host.as_str(), port)).await?;
-    Ok((listener, app))
+    Ok((listener, app, mcp_registry))
 }
 
 pub async fn build(
@@ -376,8 +387,7 @@ pub async fn build(
 }
 
 pub async fn run(config: Config, config_path: std::path::PathBuf) -> Result<(), ServerError> {
-    let (listener, app) = build(config, config_path).await?;
-    serve(listener, app).await
+    run_with_port(config, config_path, None).await
 }
 
 pub async fn run_with_port(
@@ -385,15 +395,32 @@ pub async fn run_with_port(
     config_path: std::path::PathBuf,
     port_override: Option<u16>,
 ) -> Result<(), ServerError> {
-    let (listener, app) = build_with_port(config, config_path, port_override).await?;
-    serve(listener, app).await
-}
-
-async fn serve(listener: TcpListener, app: Router) -> Result<(), ServerError> {
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            tokio::signal::ctrl_c().await.ok();
-        })
-        .await
-        .map_err(Into::into)
+    let (listener, app, mcp) =
+        assemble(config, config_path, port_override, CodexOptions::from_env()).await?;
+    #[cfg(unix)]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let sigterm = async {
+        #[cfg(unix)]
+        terminate.recv().await;
+        #[cfg(not(unix))]
+        std::future::pending::<()>().await;
+    };
+    let (stop_accepting, shutdown) = tokio::sync::oneshot::channel();
+    let http = axum::serve(listener, app).with_graceful_shutdown(async move {
+        let _ = shutdown.await;
+    });
+    let (result, ()) = tokio::join!(http, async {
+        tokio::select! {
+            _ = sigterm => {}
+            result = tokio::signal::ctrl_c() => {
+                if let Err(error) = result {
+                    tracing::error!(%error, "Ctrl+C signal listener failed");
+                }
+            }
+        }
+        let _ = stop_accepting.send(());
+        // Cancel MCP calls during the HTTP drain, not after it.
+        mcp.shutdown().await;
+    });
+    result.map_err(Into::into)
 }

@@ -9,6 +9,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 - Expand MCP server cards to inspect live tools, instructions, and advertised capabilities without starting a server.
 
+### Fixed
+- Graceful shutdown on SIGTERM or Ctrl+C cancels MCP calls and reaps local MCP servers without changing their saved enabled state.
+
 ## [0.8.0] - 2026-12-06
 
 ### Added

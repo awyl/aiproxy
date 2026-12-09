@@ -159,6 +159,8 @@ pub(crate) enum RegistryError {
     ReadOnly,
     #[error("{0}")]
     Blocked(&'static str),
+    #[error("The MCP registry is shutting down.")]
+    ShuttingDown,
     #[error("Could not save MCP settings.")]
     Store(#[from] io::Error),
 }
@@ -174,7 +176,7 @@ pub(crate) struct McpRegistry {
     allow_stdio: bool,
     yaml: BTreeMap<String, Arc<Entry>>,
     managed: RwLock<Managed>,
-    update: Mutex<()>,
+    shutting_down: Mutex<bool>,
 }
 
 impl McpRegistry {
@@ -213,7 +215,7 @@ impl McpRegistry {
                 .map(|cfg| (cfg.name.clone(), Arc::new(Entry::configured(cfg.clone()))))
                 .collect(),
             managed: RwLock::default(),
-            update: Mutex::default(),
+            shutting_down: Mutex::default(),
         }
     }
 
@@ -280,9 +282,29 @@ impl McpRegistry {
         .map_err(io::Error::other)??)
     }
 
+    async fn while_running(&self) -> Result<tokio::sync::MutexGuard<'_, bool>, RegistryError> {
+        let guard = self.shutting_down.lock().await;
+        if *guard {
+            return Err(RegistryError::ShuttingDown);
+        }
+        Ok(guard)
+    }
+
+    pub async fn shutdown(&self) {
+        let mut shutting_down = self.shutting_down.lock().await;
+        *shutting_down = true;
+        let entries = self.entries();
+        for entry in &entries {
+            // Invalidate active leases without changing persisted enabled state.
+            entry.set_enabled(false);
+        }
+        drop(shutting_down);
+        futures::future::join_all(entries.iter().map(|entry| entry.disconnect())).await;
+    }
+
     pub async fn add(&self, config: ManagedConfig) -> Result<Arc<Entry>, RegistryError> {
         config.validate()?;
-        let _update = self.update.lock().await;
+        let _update = self.while_running().await?;
         let name = config.name.clone();
         let mut saved = self.managed.read().unwrap().saved.clone();
         if self.yaml.contains_key(&name) || saved.contains_key(&name) {
@@ -309,7 +331,7 @@ impl McpRegistry {
         name: &str,
         enabled: bool,
     ) -> Result<Arc<Entry>, RegistryError> {
-        let _update = self.update.lock().await;
+        let _update = self.while_running().await?;
         let entry = self.custom_entry(name)?;
         if let Some(reason) = entry.blocked {
             return Err(RegistryError::Blocked(reason));
@@ -328,7 +350,7 @@ impl McpRegistry {
     }
 
     pub async fn remove(&self, name: &str) -> Result<(), RegistryError> {
-        let _update = self.update.lock().await;
+        let _update = self.while_running().await?;
         let entry = self.custom_entry(name)?;
         let mut saved = self.managed.read().unwrap().saved.clone();
         saved.remove(name);
