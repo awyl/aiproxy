@@ -12,9 +12,10 @@ use std::{
 };
 
 pub const MAX_FILE: usize = 512 * 1024;
-pub const MAX_BUNDLE: usize = 2 * 1024 * 1024;
-pub const MAX_FILES: usize = 128;
-const MAX_STATE: usize = 32 * 1024 * 1024;
+pub const MAX_BUNDLE: usize = 4 * 1024 * 1024;
+pub const MAX_FILES: usize = 256;
+// Base64 in the state file inflates stored bundles ~1.33x, so this caps skills before MAX_SKILLS does.
+const MAX_STATE: usize = 64 * 1024 * 1024;
 const MAX_SKILLS: usize = 64;
 pub type Files = BTreeMap<String, SkillFile>;
 

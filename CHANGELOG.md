@@ -9,6 +9,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 - Expand MCP server cards to inspect live tools, instructions, and advertised capabilities without starting a server.
 
+### Changed
+- Shared-skill limits now fit real published skills: 4 MiB and 256 files per bundle (was 2 MiB and 128 files) and 64 MiB of registry state. The Pi extension enforces the same numbers, including its 8 MiB load response cap.
+
 ### Fixed
 - Graceful shutdown on SIGTERM or Ctrl+C cancels MCP calls and reaps local MCP servers without changing their saved enabled state.
 

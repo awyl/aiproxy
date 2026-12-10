@@ -7,7 +7,7 @@ import * as host from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext, SessionShutdownEvent, SessionStartEvent } from "@earendil-works/pi-coding-agent";
 
 const MAX_FILE = 512 * 1024;
-const MAX_BUNDLE = 2 * 1024 * 1024;
+const MAX_BUNDLE = 4 * 1024 * 1024;
 type File = { path: string; data: string };
 type Bundle = { entry: string; skill_path: string; sha256: string; files: File[] };
 export type LoadedSkill = { name: string; revision: number; content: string; note?: string | null; pi_hook?: unknown };
@@ -24,7 +24,7 @@ export function skillOrigin(raw: string | undefined): string | undefined {
 }
 
 export function decodeSkill(text: string, expected: string): LoadedSkill {
-  if (text.length > 4 * 1024 * 1024) throw new Error("Skill response is too large");
+  if (text.length > 8 * 1024 * 1024) throw new Error("Skill response is too large");
   const value = JSON.parse(text);
   if (!value || typeof value !== "object" || !validSkillName(expected) || value.name !== expected ||
       !Number.isSafeInteger(value.revision) || value.revision < 1 || typeof value.content !== "string" ||
@@ -39,7 +39,7 @@ function checkedBundle(value: unknown, content: string): Bundle {
   if (!bundle || typeof bundle.entry !== "string" || !/\.[cm]?[jt]s$/.test(bundle.entry) ||
       typeof bundle.skill_path !== "string" || !/^(?:.*\/)?SKILL\.md$/.test(bundle.skill_path) ||
       typeof bundle.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(bundle.sha256) ||
-      !Array.isArray(bundle.files) || !bundle.files.length || bundle.files.length > 128) {
+      !Array.isArray(bundle.files) || !bundle.files.length || bundle.files.length > 256) {
     throw new Error("Invalid Pi hook bundle");
   }
   const names = new Map<string, { path: string; file: boolean }>();

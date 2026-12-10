@@ -285,3 +285,23 @@ fn skills_invalid_state() {
     assert!(SkillsStore::open(path.clone()).is_err());
     assert_eq!(std::fs::read_to_string(path).unwrap(), "{garbled");
 }
+
+#[test]
+fn skills_accept_cloudflare_scale_bundle() {
+    use aiproxy::skills::{SkillFile, validate_files};
+    // cloudflare/security-audit-skill ships one skill with 75 files and 1.67 MiB of content.
+    let files = (0..75)
+        .map(|i| {
+            let bytes = vec![b'x'; 1_670_000 / 75];
+            (
+                format!("references/file-{i}.md"),
+                SkillFile::new(&bytes, false, None),
+            )
+        })
+        .collect();
+    validate_files(&files).unwrap();
+    let too_many = (0..257)
+        .map(|i| (format!("f{i}.md"), SkillFile::new(b"x", false, None)))
+        .collect();
+    assert!(validate_files(&too_many).is_err());
+}
