@@ -531,7 +531,7 @@ impl SkillsStore {
             .len()
             > MAX_STATE
         {
-            return Err(invalid("skills registry is full"));
+            return Err(invalid("skills state too large"));
         }
         crate::aliases::persist_json(&self.path, &candidate).map_err(SkillsError::Persist)?;
         *live = candidate.clone();
