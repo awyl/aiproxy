@@ -16,6 +16,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { registerProxyProvider } from "./provider.ts";
 import { registerMcpTools } from "./mcp.ts";
 import { skillOrigin, validSkillName } from "./skill-hooks.ts";
+import { registerPresence } from "./presence.ts";
 import { registerUsage } from "./usage.ts";
 
 type RawConfig = {
@@ -86,4 +87,5 @@ export default async function (pi: ExtensionAPI) {
   const targetOf = await registerProxyProvider(pi, cfg);
   await registerMcpTools(pi, cfg);
   registerUsage(pi, cfg, targetOf);
+  registerPresence(pi, cfg);
 }

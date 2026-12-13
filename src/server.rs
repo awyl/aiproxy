@@ -322,9 +322,21 @@ async fn assemble(
             .clone()
             .filter(|t| !t.trim().is_empty() && !subscription_values.contains(t)),
     );
+    let presence = crate::presence::Presence::default();
+    let presence_check_in = crate::auth::apply_auth(
+        presence.check_in(),
+        crate::auth::auth_state(token.clone(), &subscription_values),
+    );
+    let presence_dashboard = dashboard.api(presence.dashboard());
     let dashboard_pages = dashboard.pages(
         Router::new()
             .route("/usage", get(crate::pages::usage_page))
+            .route(
+                "/connected",
+                get(|| async {
+                    crate::pages::with_page_frame(include_str!("connected_page.html"), "/connected")
+                }),
+            )
             .route("/models", get(crate::pages::models_page))
             .route("/aliases", get(crate::aliases::aliases_page))
             .route("/setup", get(crate::setup::setup_page))
@@ -380,6 +392,8 @@ async fn assemble(
         .merge(multiplex_router)
         .merge(mcp_admin_api)
         .merge(dashboard_pages)
+        .merge(presence_check_in)
+        .merge(presence_dashboard)
         .merge(dashboard_api)
         .merge(skill_admin_api)
         .merge(dashboard.routes())

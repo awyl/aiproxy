@@ -14,6 +14,7 @@ mod mcp_registry;
 mod model_metadata;
 mod model_visibility;
 pub mod pages;
+mod presence;
 pub mod provider;
 pub mod providers;
 pub mod server;

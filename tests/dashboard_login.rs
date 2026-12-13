@@ -51,7 +51,15 @@ async fn one_login_protects_all_pages_and_management_and_sign_out_revokes_it() {
         setup.headers()[header::LOCATION],
         "/dashboard/login?next=%2Fsetup%3Fprovider%3Dopenai-codex%253Dalice"
     );
-    let pages = ["/usage", "/models", "/aliases", "/setup", "/skills", "/mcp"];
+    let pages = [
+        "/usage",
+        "/models",
+        "/aliases",
+        "/setup",
+        "/skills",
+        "/mcp",
+        "/connected",
+    ];
     for page in pages {
         let res = send(&app, "GET", page, &[], "").await;
         assert_eq!(res.status(), 303, "{page} must require dashboard login");
@@ -70,6 +78,9 @@ async fn one_login_protects_all_pages_and_management_and_sign_out_revokes_it() {
     }
     for (method, path) in [
         ("GET", "/api/models"),
+        ("GET", "/api/connected"),
+        ("POST", "/v1/presence"),
+        ("DELETE", "/v1/presence/first"),
         ("GET", "/api/mcp/servers"),
         ("POST", "/api/mcp/servers"),
         ("POST", "/api/mcp/servers/custom/start"),
@@ -135,6 +146,38 @@ async fn one_login_protects_all_pages_and_management_and_sign_out_revokes_it() {
     }
     assert!(!set.contains("fixture-global-secret"));
     let cookie = set.split(';').next().unwrap();
+    for id in ["first", "second", "first"] {
+        let ping = send(
+            &app,
+            "POST",
+            "/v1/presence",
+            &[
+                ("authorization", "Bearer fixture-global-secret"),
+                ("content-type", "application/json"),
+            ],
+            &format!(r#"{{"id":"{id}","project":"aiproxy","label":"{id}"}}"#),
+        )
+        .await;
+        assert_eq!(ping.status(), 204);
+    }
+    let listed = send(&app, "GET", "/api/connected", &[("cookie", cookie)], "").await;
+    let rows: serde_json::Value =
+        serde_json::from_slice(&to_bytes(listed.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 2);
+    assert_eq!(rows[0]["project"], "aiproxy");
+    let auth = [("authorization", "Bearer fixture-global-secret")];
+    for (id, status) in [("bad%20id", 400), ("first", 204), ("first", 204)] {
+        let path = format!("/v1/presence/{id}");
+        assert_eq!(
+            send(&app, "DELETE", &path, &auth, "").await.status(),
+            status
+        );
+    }
+    let listed = send(&app, "GET", "/api/connected", &[("cookie", cookie)], "").await;
+    let rows: serde_json::Value =
+        serde_json::from_slice(&to_bytes(listed.into_body(), 1_000_000).await.unwrap()).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["label"], "second");
     let create = r#"{"name":"remote","url":"http://127.0.0.1:9/mcp"}"#;
     for (origin, expected) in [("https://other.test", 403), ("https://proxy.test", 200)] {
         let result = send(
