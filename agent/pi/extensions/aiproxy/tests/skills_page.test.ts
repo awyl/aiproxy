@@ -51,7 +51,7 @@ it('discovers repository skills, selects a folder and imports the pinned revisio
   if(init?.method==='POST') calls.push({url,body:JSON.parse(init.body as string)});
   if(url.endsWith('/discover')) return Response.json({commit,skills:[
    {name:'example',description:'First skill',path:'skills/example'},
-   {name:'example',description:'Alternate folder',path:'plugin/skills/example'},
+   {name:'example',description:'Alternate folder',path:'plugin/skills/example',pi_entries:['pi/extension.ts']},
   ]});
   return Response.json({skills:{}});
  }) as typeof w.fetch;}});
@@ -76,17 +76,21 @@ it('discovers repository skills, selects a folder and imports the pinned revisio
  } finally {dom.window.close();}
 });
 
-it('imports selected members and reviews them as one repository group', async () => {
+it.each([false,true])('imports members with hooks only on explicit opt-in (%s)', async withHook => {
  const page=readFileSync(new URL('../../../../../src/skills_page.html',import.meta.url),'utf8');
  const commit='a'.repeat(40), url='https://github.com/obra/superpowers';
  const names=['using-superpowers','brainstorming'];
  const calls:{url:string,body:unknown}[]=[];
  const source={owner:'obra',repo:'superpowers',commit};
- const skills=Object.fromEntries(names.map((name,i)=>[name,{draft:{id:i+1,base_revision:null,source:{...source,folder:'skills/'+name},files:{}}}]));
+ const entry='.pi/extensions/superpowers.ts', digest='b'.repeat(64);
+ const skills=Object.fromEntries(names.map((name,i)=>[name,{draft:{
+  id:i+1,base_revision:null,source:{...source,folder:'skills/'+name},files:{},
+  ...(withHook && i===0 ? {pi_hook:{entry,sha256:digest}} : {}),
+ }}]));
  const dom=new JSDOM(page,{url:'https://proxy.test/skills',runScripts:'dangerously',beforeParse(w){
   w.fetch=(async(path:string,init?:RequestInit)=>{
    if(init?.method==='POST') calls.push({url:path,body:JSON.parse(String(init.body))});
-   if(path.endsWith('/discover')) return Response.json({commit,skills:names.map(name=>({name,path:'skills/'+name}))});
+   if(path.endsWith('/discover')) return Response.json({commit,skills:names.map(name=>({name,path:'skills/'+name,pi_entries:[entry]}))});
    return Response.json({skills:path.endsWith('/import-group') ? skills : {}});
   }) as typeof w.fetch;
  }});
@@ -98,14 +102,71 @@ it('imports selected members and reviews them as one repository group', async ()
   (doc.getElementById('folder') as HTMLInputElement).value=url;
   click('#find-skills'); await settle();
   click('#select-all-skills');
+  if (withHook) doc.querySelector<HTMLSelectElement>('select[aria-label="Pi extension for using-superpowers"]')!.value=entry;
   doc.getElementById('import')!.dispatchEvent(new dom.window.Event('submit',{cancelable:true}));
   await settle();
-  expect(calls[1]).toEqual({url:'/api/skills/import-group',body:{url,commit,note:null,skills:names.map(name=>({name,path:'skills/'+name}))}});
+  expect(calls[1]).toEqual({url:'/api/skills/import-group',body:{url,commit,note:null,skills:names.map((name,i)=>({
+   name,path:'skills/'+name,...(withHook && i===0 ? {pi_entry:entry} : {}),
+  }))}});
   expect(doc.querySelectorAll('.skill-group .skill-row')).toHaveLength(2);
   click('[data-action=review-group]'); await settle();
   click('[data-action=publish-group]'); await settle();
-  expect(calls[2]?.url).toBe('/api/skills/groups/obra/superpowers/actions');
-  expect(Object.keys((calls[2]?.body as {actions:object}).actions)).toEqual(names);
+  if (withHook) {
+   expect(calls).toHaveLength(2);
+   const panel=doc.querySelector('[data-action=publish-group]')!.closest('details')!;
+   expect(panel.querySelector('[role=alert]')?.textContent).toContain('using-superpowers');
+   panel.querySelector('details')!.open=true;
+   await settle();
+   click('[data-action=publish-group]'); await settle();
+  }
+  expect(calls[2]).toEqual({url:'/api/skills/groups/obra/superpowers/actions',body:{actions:{
+   'using-superpowers':{action:'publish',draft_revision:1,base_revision:null,...(withHook ? {hook_sha256:digest} : {})},
+   'brainstorming':{action:'publish',draft_revision:2,base_revision:null},
+  }}});
+ } finally {dom.window.close();}
+});
+
+it('collapses group members and applies group controls without opening the list', async () => {
+ const page=readFileSync(new URL('../../../../../src/skills_page.html',import.meta.url),'utf8');
+ const source={owner:'obra',repo:'superpowers'};
+ const skills={
+  first:{enabled:true,published:{id:1,source,files:{}}},
+  second:{enabled:false,published:{id:2,source,files:{}}},
+  draft:{draft:{id:3,source,files:{}}},
+ };
+ const calls:unknown[]=[];
+ let confirmDelete=false;
+ const dom=new JSDOM(page,{url:'https://proxy.test/skills',runScripts:'dangerously',beforeParse(w){
+  w.confirm=()=>confirmDelete;
+  w.fetch=(async(path:string,init?:RequestInit)=>{
+   if(init?.method==='POST') calls.push({path,body:JSON.parse(String(init.body))});
+   return Response.json({skills});
+  }) as typeof w.fetch;
+ }});
+ try {
+  const d=dom.window.document, settle=()=>new Promise(r=>setTimeout(r,0));
+  const click=(a:string)=>d.querySelector<HTMLButtonElement>('[data-action='+a+']')!.click();
+  await settle();
+  const list=d.querySelector<HTMLDetailsElement>('.skill-group-members')!;
+  expect(list.open).toBe(false);
+  expect(list.querySelectorAll('.skill-row')).toHaveLength(3);
+  click('enable-group'); await settle();
+  click('disable-group'); await settle();
+  click('remove-group');
+  expect(calls).toHaveLength(2);
+  confirmDelete=true;
+  click('remove-group'); await settle();
+  const path='/api/skills/groups/obra/superpowers/actions';
+  expect(calls).toEqual([
+   ...[true,false].map(enabled=>({path,body:{actions:{
+    first:{action:'set_enabled',revision:1,enabled},second:{action:'set_enabled',revision:2,enabled},
+   }}})),
+   {path,body:{actions:{
+    first:{action:'remove',revision:1,draft_revision:null},
+    second:{action:'remove',revision:2,draft_revision:null},
+    draft:{action:'remove',revision:null,draft_revision:3},
+   }}},
+  ]);
  } finally {dom.window.close();}
 });
 
@@ -346,7 +407,9 @@ it('imports the discovered Pi entry and requires exact code approval', async () 
   (d.getElementById('find-skills') as HTMLButtonElement).click(); await settle();
   const choice=d.getElementById('skill-choice') as HTMLSelectElement;
   choice.value='0'; choice.dispatchEvent(new dom.window.Event('change'));
-  expect(d.getElementById('pi-entry')?.textContent).toContain('pi/start.ts');
+  const extension=d.getElementById('pi-entry') as HTMLSelectElement;
+  expect(extension.value).toBe('');
+  extension.value='pi/start.ts';
   d.getElementById('import')!.dispatchEvent(new dom.window.Event('submit',{cancelable:true}));
   await settle();
   expect(calls.at(-1)?.body.pi_entry).toBe('pi/start.ts');

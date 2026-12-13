@@ -543,6 +543,29 @@ if(input.action==='discover'){
             "b".repeat(40)
         );
         assert!(updated["skills"]["second"]["draft"].is_null());
+
+        let path = "/api/skills/groups/test/repo/actions";
+        let toggle = |enabled| {
+            json!({"actions":{
+                "example":{"action":"set_enabled","revision":updated["skills"]["example"]["published"]["id"],"enabled":enabled},
+                "second":{"action":"set_enabled","revision":updated["skills"]["second"]["published"]["id"],"enabled":enabled}
+            }})
+        };
+        assert_eq!(request(&app, path, toggle(false)).await.0, 200);
+        assert!(store.load("example").is_err() && store.load("second").is_err());
+        assert_eq!(request(&app, path, toggle(true)).await.0, 200);
+        assert!(store.load("example").is_ok() && store.load("second").is_ok());
+        assert!(store.admin_snapshot().skills["example"].draft.is_some());
+        let remove = |stale: bool| {
+            json!({"actions":{
+                "example":{"action":"remove","revision":updated["skills"]["example"]["published"]["id"],"draft_revision":updated["skills"]["example"]["draft"]["id"]},
+                "second":{"action":"remove","revision":if stale {json!(999)} else {updated["skills"]["second"]["published"]["id"].clone()},"draft_revision":null}
+            }})
+        };
+        assert_eq!(request(&app, path, remove(true)).await.0, 409);
+        assert!(store.load("example").is_ok() && store.load("second").is_ok());
+        assert_eq!(request(&app, path, remove(false)).await.0, 200);
+        assert!(store.admin_snapshot().skills.is_empty());
     }
 
     #[tokio::test]

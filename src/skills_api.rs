@@ -379,26 +379,29 @@ async fn apply_group(
 ) -> Result<Json<AdminSnapshot>, ApiError> {
     Ok(Json(
         group_write(store, move |state| {
-            let drafts = group_members(state, &owner, &repo)
-                .filter(|(_, skill)| skill.draft.is_some())
+            let action = req.actions.values().next().ok_or(SkillsError::Conflict)?;
+            let eligible: fn(&crate::skills::Skill) -> bool = match action {
+                Action::Publish { .. } | Action::Reject { .. } => |skill| skill.draft.is_some(),
+                Action::SetEnabled { .. } => |skill| skill.published.is_some(),
+                Action::Remove { .. } => |_| true,
+                _ => return Err(SkillsError::Invalid("Unsupported group action.")),
+            };
+            if !req.actions.values().all(|other| match (action, other) {
+                (Action::SetEnabled { enabled: a, .. }, Action::SetEnabled { enabled: b, .. }) => {
+                    a == b
+                }
+                _ => std::mem::discriminant(action) == std::mem::discriminant(other),
+            }) {
+                return Err(SkillsError::Invalid(
+                    "Use the same action for every group member.",
+                ));
+            }
+            let members = group_members(state, &owner, &repo)
+                .filter(|(_, skill)| eligible(skill))
                 .map(|(name, _)| name)
                 .collect::<std::collections::BTreeSet<_>>();
-            if drafts.is_empty() || drafts != req.actions.keys().collect() {
+            if members != req.actions.keys().collect() {
                 return Err(SkillsError::Conflict);
-            }
-            let publish = req
-                .actions
-                .values()
-                .all(|a| matches!(a, Action::Publish { .. }));
-            if !publish
-                && !req
-                    .actions
-                    .values()
-                    .all(|a| matches!(a, Action::Reject { .. }))
-            {
-                return Err(SkillsError::Invalid(
-                    "Expected publish or reject for every draft.",
-                ));
             }
             for (name, action) in req.actions {
                 SkillsStore::apply_to(state, &name, action)?;

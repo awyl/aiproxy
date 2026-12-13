@@ -482,12 +482,16 @@ The MCP backend name `skills` is reserved for the built-in registry.
 
 Open `/skills` to paste a `SKILL.md`, or open **Import skill** and enter a public
 GitHub repository URL such as `https://github.com/erkamyaman/rust-anything`.
-Select **Find skills**, choose a skill (folder paths distinguish repeated names),
-and add a **Note to agents** if needed. Import stages the selected folder at the
-exact commit found by discovery. Review the draft, then publish and enable it.
-If the repository declares a Pi extension for the selected skill, the draft
-includes the entry and its dependencies from that same commit. Review the
-code and use **Approve code & publish**. Only that exact revision is approved.
+Select **Find skills**, choose one or more skills (folder paths distinguish
+repeated names), and add a **Note to agents** if needed. Import stages the
+selection at the exact commit found by discovery. Review, publish, then enable.
+Repository groups collapse to one card with bulk enable, disable, and delete
+controls. Each skill keeps its own load name. Group update checks review changed
+members together at one commit without adding new upstream skills.
+
+Imports default to **Instructions only**. If you explicitly choose a declared
+Pi extension, the draft includes that entry and its dependencies from the same
+commit. Review the code before publishing; only that exact revision is approved.
 Other agents' hooks, MCP servers, and local tools are not installed.
 
 Skill discovery and ordinary folder import use the official `skills@1.9.0`

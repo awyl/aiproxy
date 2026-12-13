@@ -6,10 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-13
+
 ### Added
+- GitHub skill groups: select multiple skills at one commit and review updates together. Collapse each repository card or enable, disable, and delete its members in bulk. Skills still load individually by name.
+- The `/connected` dashboard shows live Pi sessions by Git project. Graceful exit removes the session immediately; crashes fall back to heartbeat expiry.
 - Expand MCP server cards to inspect live tools, instructions, and advertised capabilities without starting a server.
 
 ### Changed
+- `/v1/models` includes capabilities from the gateway's pi.dev catalog snapshot. Upgrade the gateway before updating the Pi extension.
+- Codex discovery checks the latest stable GitHub release and keeps the last known release. Environment and YAML values are fallbacks; the dashboard editor was removed.
+- GitHub imports default to instructions only. Pi extensions require explicit selection, and group review shows approval blockers beside the publish action.
 - Shared-skill limits now fit real published skills: 4 MiB and 256 files per bundle (was 2 MiB and 128 files) and 64 MiB of registry state. The Pi extension enforces the same numbers, including its 8 MiB load response cap.
 
 ### Fixed
