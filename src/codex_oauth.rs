@@ -592,15 +592,18 @@ pub fn client_version() -> String {
     env_or("AIPROXY_CODEX_CLIENT_VERSION", CODEX_CLIENT_VERSION)
 }
 
-/// Effective `client_version` for one upstream: its configured
-/// `client_version:` (the most specific setting) wins over the environment
-/// override, which wins over [`CODEX_CLIENT_VERSION`].
+/// Resolve a discovery fallback when no GitHub release is known.
 pub fn resolve_client_version(configured: Option<&str>) -> String {
+    if let Ok(version) = std::env::var("AIPROXY_CODEX_CLIENT_VERSION")
+        && !version.trim().is_empty()
+    {
+        return version.trim().to_owned();
+    }
     configured
         .map(str::trim)
         .filter(|v| !v.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(client_version)
+        .unwrap_or(CODEX_CLIENT_VERSION)
+        .to_owned()
 }
 
 /// Headers for the catalog `GET` — the Codex auth/identity set, minus the
@@ -1658,15 +1661,10 @@ mod tests {
     }
 
     #[test]
-    fn configured_client_version_wins_over_the_env_override() {
-        // Per-upstream config is the most specific setting; the env var is the
-        // global fallback/debug hook.
-        assert_eq!(resolve_client_version(Some("9.9.9")), "9.9.9");
-        assert_eq!(resolve_client_version(Some(" 9.9.9 ")), "9.9.9");
+    fn environment_wins_over_yaml_when_no_github_release_is_known() {
         let _guard = set_env_guarded("AIPROXY_CODEX_CLIENT_VERSION", "1.2.3");
+        assert_eq!(resolve_client_version(Some("9.9.9")), "1.2.3");
         assert_eq!(resolve_client_version(None), "1.2.3");
-        assert_eq!(resolve_client_version(Some("")), "1.2.3");
-        assert_eq!(resolve_client_version(Some("9.9.9")), "9.9.9");
     }
 
     #[test]

@@ -145,7 +145,11 @@ pub trait Provider: Send + Sync + 'static {
             .map_err(|error| (error, Vec::new()))
     }
 
-    fn codex_client_version(&self) -> Option<(String, Option<String>)> {
+    fn needs_codex_release(&self) -> bool {
+        false
+    }
+
+    fn codex_client_version(&self) -> Option<String> {
         None
     }
 

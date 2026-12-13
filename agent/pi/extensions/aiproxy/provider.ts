@@ -1,11 +1,7 @@
 /**
  * aiproxy provider registration: one provider entry fronting the gateway,
- * models discovered from the proxy at startup, metadata resolved from pi.dev
- * catalog API (same source pi's built-in providers use) with local cache.
+ * model IDs and capabilities come from the gateway.
  */
-import { readFileSync, writeFileSync, existsSync, mkdirSync, statSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
 import type { Model, Context, SimpleStreamOptions } from "@earendil-works/pi-ai";
 import { getApiProvider } from "@earendil-works/pi-ai/compat";
 import { cleanStream } from "./thinking.ts";
@@ -16,6 +12,7 @@ export interface ProxyModel {
   target?: string;
   display_name?: string | null;
   surface?: string;
+  metadata?: Record<string, unknown>;
 }
 
 /**
@@ -80,161 +77,6 @@ function wireBaseUrl(api: string, base: string): string | undefined {
   return api === "anthropic-messages" ? base.replace(/\/v1\/?$/, "") : undefined;
 }
 
-const PI_CATALOG_BASE = "https://pi.dev";
-const PI_CATALOG_TIMEOUT_MS = 4_000;
-const CACHE_MAX_AGE_MS = 4 * 60 * 60 * 1000; // 4h, matches pi's REMOTE_CATALOG_REFRESH_INTERVAL_MS
-const CACHE_DIR = join(homedir(), ".pi/agent");
-const CACHE_PATH = join(CACHE_DIR, "aiproxy-models.json");
-
-/** Upstream kinds that aiproxy supports — used to fetch metadata from pi.dev. */
-const UPSTREAM_KINDS = [
-  "opencode-go",
-  "minimax",
-  "zai",
-  "openrouter",
-  "nvidia",
-  // ChatGPT/Codex subscription — same provider id as pi's catalog entry, so no
-  // kind→catalog aliasing is needed.
-  "openai-codex",
-];
-
-type Catalog = Map<string, Record<string, unknown>>;
-
-/** Fetch model metadata from pi.dev catalog API for one upstream kind. */
-async function fetchPiDevCatalog(
-  kind: string,
-  fetchImpl: typeof fetch,
-): Promise<Map<string, Record<string, unknown>>> {
-  const map = new Map<string, Record<string, unknown>>();
-  try {
-    const url = `${PI_CATALOG_BASE}/api/models/providers/${encodeURIComponent(kind)}`;
-    const res = await fetchImpl(url, {
-      headers: { accept: "application/json" },
-      signal: AbortSignal.timeout(PI_CATALOG_TIMEOUT_MS),
-    });
-    if (!res.ok) return map;
-    const data = await res.json();
-    const entries: Record<string, unknown>[] = Array.isArray(data)
-      ? data
-      : typeof data === "object" && data !== null && "models" in data
-        ? (data as { models: unknown[] }).models as Record<string, unknown>[]
-        : typeof data === "object" && data !== null
-          ? Object.values(data) as Record<string, unknown>[]
-          : [];
-    for (const entry of entries) {
-      if (entry && typeof entry === "object" && "id" in entry) {
-        map.set(`${kind}/${entry.id}`, entry);
-      }
-    }
-  } catch {
-    // pi.dev unreachable — degrade gracefully
-  }
-  return map;
-}
-
-/** Read cached catalog from disk. */
-function readCache(): Map<string, Record<string, unknown>> | undefined {
-  try {
-    if (!existsSync(CACHE_PATH)) return undefined;
-    const stat = statSync(CACHE_PATH);
-    if (Date.now() - stat.mtimeMs > CACHE_MAX_AGE_MS) return undefined;
-    const raw = JSON.parse(readFileSync(CACHE_PATH, "utf8")) as Record<string, Record<string, unknown>>;
-    const map = new Map<string, Record<string, unknown>>();
-    for (const [k, v] of Object.entries(raw)) map.set(k, v);
-    return map;
-  } catch {
-    return undefined;
-  }
-}
-
-/** Write catalog cache to disk. */
-function writeCache(catalog: Map<string, Record<string, unknown>>): void {
-  try {
-    mkdirSync(CACHE_DIR, { recursive: true });
-    const obj: Record<string, Record<string, unknown>> = {};
-    for (const [k, v] of catalog) obj[k] = v;
-    writeFileSync(CACHE_PATH, JSON.stringify(obj, null, 2));
-  } catch {
-    // best-effort
-  }
-}
-
-/**
- * Build catalog: try cache first (unless testing with custom fetchImpl), then
- * fetch from pi.dev for each upstream kind, merge, and persist.
- */
-export async function loadCatalog(
-  kinds: string[] = UPSTREAM_KINDS,
-  fetchImpl?: typeof fetch,
-  onRefresh?: (refresh: Promise<Catalog>) => void,
-): Promise<Catalog> {
-  // When a custom fetchImpl is provided (tests), skip cache entirely
-  if (!fetchImpl) {
-    const cached = readCache();
-    if (cached && cached.size > 0) {
-      console.log(`[aiproxy] loaded ${cached.size} model(s) from cache`);
-      const refresh = refreshCatalog(kinds, fetch, cached).catch(() => cached);
-      onRefresh?.(refresh);
-      return cached;
-    }
-  }
-
-  // No cache or stale, or test mode — fetch from pi.dev
-  return refreshCatalog(kinds, fetchImpl ?? fetch);
-}
-
-/** Fetch from pi.dev for all upstream kinds, merge, write cache. */
-async function refreshCatalog(
-  kinds: string[],
-  fetchImpl: typeof fetch,
-  cached?: Catalog,
-): Promise<Catalog> {
-  // Preserve last-known metadata if a provider's refresh fails.
-  const catalog = readModelsStore();
-  for (const [k, v] of cached ?? []) catalog.set(k, v);
-
-  // Fetch from pi.dev for each upstream kind (parallel)
-  const results = await Promise.allSettled(
-    kinds.map((kind) => fetchPiDevCatalog(kind, fetchImpl)),
-  );
-  for (const r of results) {
-    if (r.status === "fulfilled") {
-      for (const [k, v] of r.value) catalog.set(k, v);
-    }
-  }
-
-  if (catalog.size > 0) {
-    console.log(`[aiproxy] loaded ${catalog.size} model metadata(s) from pi.dev`);
-    writeCache(catalog);
-  }
-  return catalog;
-}
-
-/** Read models-store.json (pi's built-in provider catalog, best-effort). */
-function readModelsStore(): Map<string, Record<string, unknown>> {
-  const candidates = [
-    join(homedir(), ".pi/agent/models-store.json"),
-    join(process.cwd(), ".pi/models-store.json"),
-  ];
-  for (const p of candidates) {
-    try {
-      if (!existsSync(p)) continue;
-      const raw = JSON.parse(readFileSync(p, "utf8")) as Record<
-        string,
-        { models?: Array<Record<string, unknown>> }
-      >;
-      const map = new Map<string, Record<string, unknown>>();
-      for (const [provider, data] of Object.entries(raw)) {
-        for (const m of data.models ?? []) {
-          map.set(`${provider}/${m.id}`, m);
-        }
-      }
-      return map;
-    } catch { /* try next */ }
-  }
-  return new Map();
-}
-
 /**
  * Strip subscription suffix from provider ID for catalog lookup.
  * "opencode-go=alice" → "opencode-go", "opencode-go" → "opencode-go"
@@ -280,7 +122,6 @@ export interface ProxyProviderConfig {
 }
 
 export interface ProxyProviderOptions {
-  catalog?: Map<string, Record<string, unknown>> | Promise<Map<string, Record<string, unknown>>>;
   fetchImpl?: typeof fetch;
 }
 
@@ -305,30 +146,13 @@ export async function registerProxyProvider(
   }
 
   // Discover models once before startup selection, then refresh while running.
-  let refresh: Promise<Catalog> | undefined;
-  const [catalogRaw, models] = await Promise.all([
-    opts.catalog ?? loadCatalog(UPSTREAM_KINDS, opts.fetchImpl, pending => { refresh = pending; }),
-    fetchModels(AbortSignal.timeout(10_000)).catch((err: unknown) => {
-      console.warn(
-        `[aiproxy] could not fetch ${base}/models: ${err instanceof Error ? err.message : String(err)}\n` +
-        "           no models registered — check aiproxy.json and that the gateway is running.",
-      );
-      return [];
-    }),
-  ]);
-  let catalog = catalogRaw instanceof Map ? catalogRaw : new Map();
-  const metadataReady = refresh?.then(fresh => { catalog = fresh; });
-  if (catalog.size > 0) {
-    console.log(`[aiproxy] loaded ${catalog.size} model(s) from pi model store`);
-  }
+  const models = await fetchModels(AbortSignal.timeout(10_000)).catch((err: unknown) => {
+    console.warn(`[aiproxy] could not fetch ${base}/models: ${err instanceof Error ? err.message : String(err)}`);
+    return [];
+  });
 
   let targets = new Map(models.map(m => [m.id, m.target ?? m.id]));
   const targetOf = (id: string) => targets.get(id) ?? id;
-
-  function modelMetadata(m: ProxyModel) {
-    const [provider, ...modelId] = (m.target ?? m.id).split("/");
-    return catalog.get(`${stripSubSuffix(provider)}/${modelId.join("/")}`);
-  }
 
   function applyModels(nextModels: ProxyModel[]): void {
     pi.registerProvider("aiproxy", {
@@ -346,7 +170,7 @@ export async function registerProxyProvider(
         return baseStream;
       },
       models: nextModels.map((m) => {
-        const meta = modelMetadata(m);
+        const meta = m.metadata;
         const model = fromCatalog(m.id, meta ?? {}, m.surface, base);
         if (m.target || !meta) model.name = m.display_name ?? m.id;
         return model;
@@ -356,7 +180,7 @@ export async function registerProxyProvider(
   }
 
   applyModels(models);
-  registerModelRefresh(pi, models, fetchModels, applyModels, { ready: metadataReady, modelMetadata });
+  registerModelRefresh(pi, models, fetchModels, applyModels);
 
   // Fire pi's attribution for aiproxy models — see attributionHeaders above.
   // The hook runs inside pi's transformHeaders for EVERY provider request;

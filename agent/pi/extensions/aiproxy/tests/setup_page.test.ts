@@ -235,35 +235,8 @@ describe("setup page", () => {
   });
 });
 
-it("saves and clears the selected Codex version without losing edits to polling", async () => {
-  const status = {
-    ...AUTHORIZING,
-    provider: "openai-codex=bob",
-    client_version: "1.2.3",
-    client_version_override: null,
-  };
-  const { dom, posted } = await page(status, TWO_SUBS, "?provider=openai-codex%3Dbob");
-  const doc = dom.window.document;
-  const input = () => doc.querySelector<HTMLInputElement>(".card #client-version")!;
-  try {
-    expect(input()?.value).toBe("1.2.3");
-    input().value = "4.5.6";
-    status.expires_in--;
-    await tick(dom);
-    expect(input().value).toBe("4.5.6");
-    doc.querySelector<HTMLButtonElement>("#save-client-version")!.click();
-    await settle(dom);
-    expect(posted[0]).toEqual({
-      url: "/api/codex/client-version",
-      body: { provider: "openai-codex=bob", client_version: "4.5.6" },
-    });
-    expect(cardText(dom)).toContain("catalog unavailable");
-    doc.querySelector<HTMLButtonElement>("#clear-client-version")!.click();
-    await settle(dom);
-    expect(posted[1]?.body).toEqual({ provider: "openai-codex=bob", client_version: null });
-    expect(input().value).toBe("1.2.3");
-    expect(cardText(dom)).not.toContain("catalog unavailable");
-  } finally {
-    dom.window.close();
-  }
+it("does not offer a Codex version editor", async () => {
+  const { dom } = await page({ ...AUTHORIZING, client_version: "1.2.3" });
+  expect(dom.window.document.querySelector("#client-version")).toBeNull();
+  dom.window.close();
 });

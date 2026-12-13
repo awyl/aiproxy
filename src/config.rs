@@ -400,9 +400,6 @@ impl Config {
                 if u.discover {
                     tracing::debug!(
                         upstream = %u.effective_name(),
-                        client_version = %crate::codex_oauth::resolve_client_version(
-                            u.client_version.as_deref()
-                        ),
                         "openai-codex discovery: probing {{base}}/codex/models on the model-refresh tick"
                     );
                 }

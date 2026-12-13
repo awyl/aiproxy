@@ -10,7 +10,7 @@ describe("real pi selected-model refresh", () => {
     const dir = mkdtempSync(join(tmpdir(), "aiproxy-refresh-sdk-"));
     const fetchImpl = vi.fn()
       .mockResolvedValueOnce({ok:true,json:async()=>({data:[{id:"default/planner",target:"opencode-go/old",surface:"chat"}]})})
-      .mockResolvedValue({ok:true,json:async()=>({data:[{id:"default/planner",target:"openai-codex/new",surface:"responses"}]})});
+      .mockResolvedValue({ok:true,json:async()=>({data:[{id:"default/planner",target:"openai-codex/new",surface:"responses",metadata:{reasoning:true,contextWindow:272_000,maxTokens:32_000}}]})});
     const settings = SettingsManager.inMemory();
     const runtime = await ModelRuntime.create({
       authPath:join(dir,"auth.json"),modelsPath:null,modelsStorePath:join(dir,"models-store.json"),
@@ -22,7 +22,6 @@ describe("real pi selected-model refresh", () => {
       extensionFactories:[async pi => {
         await registerProxyProvider(pi,{base:"http://mock/v1",apiKey:"test-key"},{
           fetchImpl:fetchImpl as never,
-          catalog:new Map([["openai-codex/new",{reasoning:true,contextWindow:272_000,maxTokens:32_000}]]),
         });
       }],
     });

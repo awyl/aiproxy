@@ -34,6 +34,7 @@ pub enum ServerError {
 pub struct CodexOptions {
     pub auth_base_url: String,
     pub token_url: String,
+    pub release_url: Option<String>,
 }
 
 impl CodexOptions {
@@ -41,6 +42,7 @@ impl CodexOptions {
         Self {
             auth_base_url: crate::codex_oauth::auth_base_url(),
             token_url: crate::codex_oauth::token_url(),
+            release_url: Some(crate::codex_client_versions::RELEASE_URL.into()),
         }
     }
 }
@@ -84,21 +86,10 @@ async fn assemble(
         Some(config_path.as_path()),
         &codex.token_url,
     ));
-    let versions_path =
-        crate::aliases::runtime_state_path(&config_path, "aiproxy-codex-client-versions.json");
-    let versions = Arc::new(
-        crate::codex_client_versions::CodexClientVersions::load(versions_path.clone()).map_err(
-            |e| {
-                std::io::Error::new(
-                    e.kind(),
-                    format!(
-                        "Codex client version state {}: {e}",
-                        versions_path.display()
-                    ),
-                )
-            },
-        )?,
-    );
+    let versions = Arc::new(crate::codex_client_versions::CodexClientVersions::load(
+        crate::aliases::runtime_state_path(&config_path, "aiproxy-codex-release.json"),
+        codex.release_url,
+    ));
     let providers = build_providers_with_versions(&config, &codex_managers, versions.clone());
     let mut visibility_defaults = std::collections::BTreeMap::new();
     for (upstream, provider) in config.upstreams.iter().zip(&providers) {
@@ -139,6 +130,9 @@ async fn assemble(
     tracing::info!(path = %aliases_path.display(), "model alias state");
     let mut registry = ModelRegistry::with_aliases(providers, aliases)?;
     registry.codex_versions = versions;
+    registry.metadata = crate::model_metadata::ModelMetadata::load(
+        crate::aliases::runtime_state_path(&config_path, "aiproxy-model-metadata.json"),
+    );
     let visibility_path =
         crate::aliases::runtime_state_path(&config_path, "aiproxy-model-visibility.json");
     registry.visibility = crate::model_visibility::ModelVisibility::load(
@@ -157,6 +151,25 @@ async fn assemble(
     tracing::info!(path = %visibility_path.display(), "model visibility state");
     let registry = Arc::new(registry);
     registry.refresh().await;
+    let kinds: std::collections::BTreeSet<_> = config
+        .upstreams
+        .iter()
+        .map(|upstream| upstream.kind.as_str())
+        .filter(|kind| crate::model_metadata::KINDS.contains(kind))
+        .collect();
+    if !kinds.is_empty() {
+        let registry = Arc::downgrade(&registry);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(4 * 60 * 60));
+            loop {
+                tick.tick().await;
+                let Some(registry) = registry.upgrade() else {
+                    break;
+                };
+                registry.metadata.refresh(&kinds).await;
+            }
+        });
+    }
 
     // Codex background refresh: wake up every ~10 min (plus jitter), refresh
     // any access token inside the 60-minute margin. The manager coalesces
@@ -343,11 +356,7 @@ async fn assemble(
                 .route("/api/codex/start", post(crate::setup::codex_start))
                 .route("/api/codex/complete", post(crate::setup::codex_complete))
                 .route("/api/codex/status", get(crate::setup::codex_status))
-                .route("/api/codex/providers", get(crate::setup::codex_providers))
-                .route(
-                    "/api/codex/client-version",
-                    axum::routing::put(crate::setup::set_codex_client_version),
-                ),
+                .route("/api/codex/providers", get(crate::setup::codex_providers)),
         )
         .with_state(state.clone());
     let mcp_admin_api = dashboard.api(crate::mcp_admin::router(mcp_registry.clone()));

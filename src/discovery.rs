@@ -11,6 +11,7 @@ pub struct ModelRegistry {
     pub(crate) visibility: crate::model_visibility::ModelVisibility,
     aliases: crate::aliases::AliasStore,
     providers: Vec<Arc<dyn Provider>>,
+    pub(crate) metadata: crate::model_metadata::ModelMetadata,
     pub(crate) codex_versions: Arc<crate::codex_client_versions::CodexClientVersions>,
     refresh_lock: tokio::sync::Mutex<()>,
     catalog: RwLock<BTreeMap<String, Vec<Model>>>,
@@ -102,6 +103,7 @@ impl ModelRegistry {
             ),
             aliases: crate::aliases::AliasStore::memory(),
             providers,
+            metadata: Default::default(),
             codex_versions: Arc::default(),
             refresh_lock: tokio::sync::Mutex::new(()),
             catalog: RwLock::new(BTreeMap::new()),
@@ -177,33 +179,19 @@ impl ModelRegistry {
     /// only reaching the log (`POST /api/reload` shows them).
     pub async fn refresh_report(&self) -> Vec<RefreshOutcome> {
         let _guard = self.refresh_lock.lock().await;
-        self.refresh_matching(None).await
-    }
-
-    pub(crate) async fn set_codex_client_version(
-        &self,
-        id: &str,
-        version: Option<String>,
-    ) -> std::io::Result<()> {
-        let _guard = self.refresh_lock.lock().await;
-        let versions = self.codex_versions.clone();
-        let target = id.to_owned();
-        tokio::task::spawn_blocking(move || versions.set(target, version)).await??;
-        self.refresh_matching(Some(id)).await;
-        Ok(())
-    }
-
-    pub(crate) fn probe_error(&self, id: &str) -> Option<String> {
-        self.last_errors.read().unwrap().get(id).cloned()
-    }
-
-    async fn refresh_matching(&self, only: Option<&str>) -> Vec<RefreshOutcome> {
-        let mut set = JoinSet::new();
-        for p in self
+        if self
             .providers
             .iter()
-            .filter(|p| only.is_none_or(|id| p.id() == id))
+            .any(|provider| provider.needs_codex_release())
         {
+            self.codex_versions.refresh().await;
+        }
+        self.refresh_matching().await
+    }
+
+    async fn refresh_matching(&self) -> Vec<RefreshOutcome> {
+        let mut set = JoinSet::new();
+        for p in self.providers.iter() {
             let p = p.clone();
             set.spawn(async move {
                 // NVIDIA also fetches a filtered web catalog and its remaining
@@ -254,9 +242,6 @@ impl ModelRegistry {
         {
             let cat = self.catalog.read().unwrap();
             for (id, models) in cat.iter() {
-                if only.is_some_and(|target| id != target) {
-                    continue;
-                }
                 updated.entry(id.clone()).or_insert_with(|| {
                     let mut models = models.clone();
                     // Availability can be retained, but a free offer may have expired.
@@ -291,11 +276,7 @@ impl ModelRegistry {
             }
         }
         report.sort_by(|a, b| a.id.cmp(&b.id));
-        if only.is_some() {
-            self.catalog.write().unwrap().extend(updated);
-        } else {
-            *self.catalog.write().unwrap() = updated;
-        }
+        *self.catalog.write().unwrap() = updated;
         // `updated` also holds the retained entries of providers that failed, so
         // pass only the ids that actually answered this round.
         let answered: Vec<String> = report
@@ -325,7 +306,7 @@ impl ModelRegistry {
                 ProviderCatalog {
                     models: cat.get(&id).cloned().unwrap_or_default(),
                     error: errors.get(&id).cloned(),
-                    client_version: p.codex_client_version().map(|(version, _)| version),
+                    client_version: p.codex_client_version(),
                     id,
                 }
             })

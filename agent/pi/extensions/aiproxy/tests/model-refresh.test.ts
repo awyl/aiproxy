@@ -38,6 +38,13 @@ describe('model refresh lifecycle',()=>{
     h.idle(); await h.emit('agent_settled'); expect(h.apply).toHaveBeenCalledWith(next);
     expect(h.fetchModels).toHaveBeenCalledTimes(1);
   });
+  it('applies metadata-only changes when the agent settles',async()=>{
+    const update = [{...first[0], metadata:{contextWindow:272_000,reasoning:true}}];
+    const h=harness(vi.fn().mockResolvedValue(update));
+    await h.emit('session_start'); h.busy();
+    await vi.advanceTimersByTimeAsync(60_000); expect(h.apply).not.toHaveBeenCalled();
+    h.idle(); await h.emit('agent_settled'); expect(h.apply).toHaveBeenCalledWith(update);
+  });
   it('keeps working models on failures and warns once per outage',async()=>{
     const h=harness(vi.fn().mockRejectedValue(new Error('offline')));
     await h.emit('session_start'); await vi.advanceTimersByTimeAsync(120_000);

@@ -1,44 +1,88 @@
-use std::{collections::BTreeMap, fs, io, path::PathBuf, sync::RwLock};
+use serde::Deserialize;
+use std::{path::PathBuf, sync::RwLock, time::Duration};
+
+pub(crate) const RELEASE_URL: &str = "https://api.github.com/repos/openai/codex/releases/latest";
 
 #[derive(Default)]
 pub(crate) struct CodexClientVersions {
     path: Option<PathBuf>,
-    overrides: RwLock<BTreeMap<String, String>>,
+    url: Option<String>,
+    latest: RwLock<Option<String>>,
+}
+
+#[derive(Deserialize)]
+struct Release {
+    tag_name: String,
+    draft: bool,
+    prerelease: bool,
+}
+
+impl Release {
+    fn version(&self) -> Option<&str> {
+        let version = self.tag_name.strip_prefix("rust-v")?;
+        (!self.draft && !self.prerelease && valid_version(version)).then_some(version)
+    }
 }
 
 impl CodexClientVersions {
-    pub(crate) fn load(path: PathBuf) -> io::Result<Self> {
-        let overrides = match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
-            Err(error) => return Err(error),
-        };
-        Ok(Self {
+    pub(crate) fn load(path: PathBuf, url: Option<String>) -> Self {
+        let latest = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<String>(&bytes).ok())
+            .filter(|version| valid_version(version));
+        Self {
             path: Some(path),
-            overrides: RwLock::new(overrides),
-        })
-    }
-
-    pub(crate) fn get(&self, id: &str) -> Option<String> {
-        self.overrides.read().unwrap().get(id).cloned()
-    }
-
-    pub(crate) fn set(&self, id: String, version: Option<String>) -> io::Result<()> {
-        let mut current = self.overrides.write().unwrap();
-        let mut next = current.clone();
-        match version {
-            Some(version) => {
-                next.insert(id, version);
-            }
-            None => {
-                next.remove(&id);
-            }
+            url,
+            latest: RwLock::new(latest),
         }
+    }
+
+    pub(crate) fn latest(&self) -> Option<String> {
+        self.latest.read().unwrap().clone()
+    }
+
+    pub(crate) async fn refresh(&self) {
+        let Some(url) = &self.url else { return };
+        let result = async {
+            reqwest::Client::new()
+                .get(url)
+                .header("User-Agent", "aiproxy")
+                .header("Accept", "application/vnd.github+json")
+                .timeout(Duration::from_secs(3))
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<Release>()
+                .await
+        }
+        .await;
+        let release = match result {
+            Ok(release) => release,
+            Err(error) => {
+                tracing::warn!(%error, "Codex release lookup failed; keeping last known version");
+                return;
+            }
+        };
+        let Some(version) = release.version() else {
+            tracing::warn!(tag = %release.tag_name, "unexpected Codex stable release tag");
+            return;
+        };
+        if self.latest.read().unwrap().as_deref() == Some(version) {
+            return;
+        }
+        *self.latest.write().unwrap() = Some(version.to_owned());
         if let Some(path) = &self.path {
-            crate::aliases::persist_json(path, &next)?;
+            let path = path.clone();
+            let version = version.to_owned();
+            if let Err(error) =
+                tokio::task::spawn_blocking(move || crate::aliases::persist_json(&path, &version))
+                    .await
+                    .map_err(std::io::Error::other)
+                    .and_then(|result| result)
+            {
+                tracing::warn!(%error, "could not persist latest Codex release");
+            }
         }
-        *current = next;
-        Ok(())
     }
 }
 
@@ -48,21 +92,4 @@ pub(crate) fn valid_version(version: &str) -> bool {
         && version
             .split('.')
             .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn failed_write_keeps_previous_override() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("versions.json");
-        let store = CodexClientVersions::load(path.clone()).unwrap();
-        store.set("alice".into(), Some("1.2.3".into())).unwrap();
-        fs::remove_file(&path).unwrap();
-        fs::create_dir(&path).unwrap();
-        assert!(store.set("alice".into(), Some("2.3.4".into())).is_err());
-        assert_eq!(store.get("alice").as_deref(), Some("1.2.3"));
-    }
 }

@@ -243,13 +243,8 @@ model-refresh tick. Offered entries are the ones the picker itself shows:
 Hidden entries such as `codex-auto-review` are skipped. A
 `models:` list is optional; when present it is the fallback if the probe cannot answer
 and no previous catalog exists. Without either, the catalog stays empty until login.
-- **Codex client version** — edit it in the subscription card on `/setup`. Save or clear
-  it to refresh only that subscription without restarting or signing in again. The
-  effective version appears in its `/models` heading. A failed probe keeps the previous
-  list and reports the error. A static list is not re-probed. Save overrides YAML,
-  `AIPROXY_CODEX_CLIENT_VERSION`, and the built-in default; Clear restores that chain.
-  Overrides live in `aiproxy-codex-client-versions.json` (`AIPROXY_RUNTIME_DIR` →
-  existing `/runtime` → the config file's directory), separate from OAuth tokens.
+- **Codex client version** — shown read-only on `/models`. Dashboard overrides
+  are no longer read. Existing YAML values stay valid as fallbacks.
 - Not logged in yet? Requests fail `502` with a hint to open `/setup`.
 
 **Where the login is stored.** `{state-dir}/openai-codex-oauth-{name}.json`, mode `0600`,
@@ -265,20 +260,22 @@ own, so the models appear without a restart.
 
 **`client_version` matters.** The catalog `GET` sends a `client_version`, and the
 backend hides models newer than that version — with no error, just an empty list.
-aiproxy therefore sends a recent Codex CLI version (`CODEX_CLIENT_VERSION` in
-`src/codex_oauth.rs`), **not** its own. Verified live: no parameter → `400`;
+aiproxy checks the latest stable Codex CLI release on GitHub before discovery for
+all accounts with discovery enabled. It sends the Codex version, **not** its own. Verified live: no parameter → `400`;
 `0.4.0` → `200 {"models":[]}`; `0.161.0` → `200`, 10 models.
 
-Bump it per upstream in the config, or globally in the environment:
+Set a fallback per upstream in the config, or globally in the environment:
 
 ```yaml
 - kind: openai-codex
   name: nyccom
-  client_version: "0.161.0"   # optional; wins over AIPROXY_CODEX_CLIENT_VERSION
+  client_version: "0.161.0"   # optional fallback if GitHub and the environment give no version
 ```
 
-Resolution order: `client_version:` → `AIPROXY_CODEX_CLIENT_VERSION` → built-in
-default. `client_version:` is only valid on the `openai-codex` kind.
+Resolution order: latest stable GitHub release → last known GitHub release →
+`AIPROXY_CODEX_CLIENT_VERSION` → `client_version:` → built-in default.
+The last known release is saved in `aiproxy-codex-release.json` in the runtime directory.
+`client_version:` is only valid on the `openai-codex` kind.
 
 **More than one subscription.** Give each upstream a `name:` — ids become
 `openai-codex=<name>`, each with its own login, state file and model prefix:
@@ -461,9 +458,11 @@ the extension's own — the proxy's `aiproxy.yaml` is never read by pi, and neit
 
 Models auto-register from the proxy's `/v1/models`. Wire format
 (openai-completions / anthropic-messages / openai-responses) is set per-model from the
-`surface` the proxy reports, and metadata (context window, max tokens, reasoning,
-thinking levels, cost) is resolved from the pi.dev model catalog, with pi's local
-`models-store.json` as fallback.
+`surface` the proxy reports. Aiproxy fetches capabilities (context window, max tokens,
+reasoning, thinking levels, cost) from pi.dev in the background and serves them as
+optional `metadata` in the same response. Last good catalogs are saved in
+`aiproxy-model-metadata.json` in the runtime directory. Upgrade the gateway
+before the extension.
 
 ## Shared skills
 

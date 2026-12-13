@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { registerProxyProvider, attributionHeaders, loadCatalog, SURFACE_API, fromCatalog } from "../provider.ts";
+import { registerProxyProvider, attributionHeaders, SURFACE_API, fromCatalog } from "../provider.ts";
 
 function stubPi() {
   return { registerTool: vi.fn(), registerProvider: vi.fn(), on: vi.fn() };
@@ -9,20 +9,20 @@ const modelsResponse = {
   ok: true,
   json: async () => ({
     data: [
-      { id: "minimax/MiniMax-M3", surface: "chat" },
+      { id: "minimax/MiniMax-M3", surface: "chat", metadata: { api: "anthropic-messages", contextWindow: 1_048_576 } },
       { id: "opencode-go/minimax-m3", surface: "messages" },
       { id: "opencode-go/mimo-v2.5", surface: "chat", display_name: "MiMo" },
     ],
   }),
 };
 
-async function registerWith(modelsResponseBody: unknown, catalog = new Map()) {
+async function registerWith(modelsResponseBody: unknown) {
   const pi = stubPi();
   const fetchImpl = vi.fn().mockResolvedValue(modelsResponseBody);
   await registerProxyProvider(
     pi as never,
     { base: "http://p:9999/v1", apiKey: "k", token: "k" },
-    { catalog, fetchImpl: fetchImpl as unknown as typeof fetch },
+    { fetchImpl: fetchImpl as unknown as typeof fetch },
   );
   return { pi, fetchImpl };
 }
@@ -38,8 +38,7 @@ describe("registerProxyProvider", () => {
   });
 
   it("proxy surface chat wins over catalog api and needs no baseUrl override", async () => {
-    const catalog = new Map([["minimax/MiniMax-M3", { api: "anthropic-messages", contextWindow: 1_048_576 }]]);
-    const { pi } = await registerWith(modelsResponse, catalog);
+    const { pi } = await registerWith(modelsResponse);
     const m = pi.registerProvider.mock.calls[0][1].models.find((x: { id: string }) => x.id === "minimax/MiniMax-M3");
     expect(m.api).toBe("openai-completions");
     expect(m.baseUrl).toBeUndefined();
@@ -58,20 +57,16 @@ describe("registerProxyProvider", () => {
     // Two openai-codex upstreams: ids carry the subscription suffix, the catalog
     // key does not — both must resolve to the same metadata and stay distinct
     // model ids for pi.
-    const catalog = new Map([
-      ["openai-codex/gpt-5.6-sol", { api: "openai-codex-responses", contextWindow: 272_000 }],
-    ]);
     const { pi } = await registerWith(
       {
         ok: true,
         json: async () => ({
           data: [
-            { id: "openai-codex=alice/gpt-5.6-sol", surface: "responses" },
-            { id: "openai-codex=bob/gpt-5.6-sol", surface: "responses" },
+            { id: "openai-codex=alice/gpt-5.6-sol", surface: "responses", metadata: { contextWindow: 272_000 } },
+            { id: "openai-codex=bob/gpt-5.6-sol", surface: "responses", metadata: { contextWindow: 272_000 } },
           ],
         }),
       },
-      catalog,
     );
     const cfg = pi.registerProvider.mock.calls[0][1];
     expect(cfg.models).toHaveLength(2);
@@ -97,7 +92,7 @@ describe("registerProxyProvider", () => {
     await registerProxyProvider(
       pi as never,
       { base: "http://p:9999/v1", apiKey: "", token: undefined },
-      { catalog: new Map(), fetchImpl: fetchImpl as unknown as typeof fetch },
+      { fetchImpl: fetchImpl as unknown as typeof fetch },
     );
     const cfg = pi.registerProvider.mock.calls[0][1];
     expect(cfg.models).toHaveLength(0);
@@ -172,60 +167,7 @@ describe("before_provider_headers wiring", () => {
   });
 });
 
-describe("loadCatalog — fetches from pi.dev and caches", () => {
-  const piDevResponse = {
-    ok: true,
-    json: async () => ({
-      "mimo-v2.5": {
-        id: "mimo-v2.5",
-        name: "MiMo",
-        contextWindow: 1_000_000,
-        maxTokens: 32_000,
-        reasoning: true,
-      },
-    }),
-  };
-
-  it("fetches from pi.dev for each upstream kind and merges results", async () => {
-    const fetchImpl = vi.fn().mockResolvedValue(piDevResponse);
-    const catalog = await loadCatalog(["opencode-go"], fetchImpl as unknown as typeof fetch);
-    expect(catalog.get("opencode-go/mimo-v2.5")).toMatchObject({
-      contextWindow: 1_000_000,
-      reasoning: true,
-    });
-    expect(fetchImpl).toHaveBeenCalledWith(
-      expect.stringContaining("pi.dev/api/models/providers/opencode-go"),
-      expect.anything(),
-    );
-  });
-
-  it("degrades gracefully when pi.dev is unreachable", async () => {
-    const fetchImpl = vi.fn().mockRejectedValue(new Error("ENOTFOUND"));
-    const catalog = await loadCatalog(["opencode-go"], fetchImpl as unknown as typeof fetch);
-    // no crash, just empty (or from models-store.json)
-    expect(catalog).toBeInstanceOf(Map);
-  });
-
-  it("merges multiple upstream kinds in parallel", async () => {
-    const kinds = ["opencode-go", "minimax"];
-    const fetchImpl = vi.fn().mockResolvedValue(piDevResponse);
-    const catalog = await loadCatalog(kinds, fetchImpl as unknown as typeof fetch);
-    // Both kinds fetched
-    expect(fetchImpl).toHaveBeenCalledTimes(2);
-    expect(catalog.has("opencode-go/mimo-v2.5")).toBe(true);
-    expect(catalog.has("minimax/mimo-v2.5")).toBe(true);
-  });
-
-  it("fetches the openai-codex catalog under pi's own provider id", async () => {
-    const fetchImpl = vi.fn().mockResolvedValue(piDevResponse);
-    await loadCatalog(["openai-codex"], fetchImpl as unknown as typeof fetch);
-    // no kind→catalog aliasing: the proxy kind is already pi's provider id
-    expect(fetchImpl).toHaveBeenCalledWith(
-      expect.stringContaining("pi.dev/api/models/providers/openai-codex"),
-      expect.anything(),
-    );
-  });
-
+describe("proxied Codex models", () => {
   it("codex models stream over the responses surface", () => {
     expect(SURFACE_API["responses"]).toBe("openai-responses");
     const model = fromCatalog("openai-codex/gpt-5.6-sol", {}, "responses");
@@ -253,8 +195,8 @@ describe("model aliases", () => {
       thinkingLevelMap:{high:"high"}, cost:{input:1,output:2,cacheRead:0.1,cacheWrite:0},
       headers:{"x-test":"target"}, compat:{supportsStore:false} };
     const { pi } = await registerWith({ok:true,json:async()=>({data:[
-      {id:"default/planner",target:"openai-codex=alice/gpt-sol",surface:"responses",display_name:"default/planner"}
-    ]})}, new Map([["openai-codex/gpt-sol",meta]]));
+      {id:"default/planner",target:"openai-codex=alice/gpt-sol",surface:"responses",display_name:"default/planner",metadata:meta}
+    ]})});
     const model = pi.registerProvider.mock.calls[0][1].models[0];
     expect(model).toMatchObject({...meta, id:"default/planner",name:"default/planner",api:"openai-responses"});
     expect(model.baseUrl).toBeUndefined();
@@ -262,8 +204,8 @@ describe("model aliases", () => {
 
   it("preserves nested target paths and the messages wire base", async () => {
     const { pi } = await registerWith({ok:true,json:async()=>({data:[
-      {id:"default/writer",target:"openrouter/anthropic/claude",surface:"messages"}
-    ]})}, new Map([["openrouter/anthropic/claude",{reasoning:true,contextWindow:200_000}]]));
+      {id:"default/writer",target:"openrouter/anthropic/claude",surface:"messages",metadata:{reasoning:true,contextWindow:200_000}}
+    ]})});
     expect(pi.registerProvider.mock.calls[0][1].models[0]).toMatchObject({
       id:"default/writer", name:"default/writer", reasoning:true,contextWindow:200_000,
       api:"anthropic-messages",baseUrl:"http://p:9999"
@@ -298,14 +240,13 @@ describe("automatic provider refresh", () => {
     vi.useFakeTimers();
     const pi = stubPi();
     const initial = [{id:"default/fast",target:"opencode-go/old",surface:"chat"}];
-    const changed = [{id:"default/fast",target:"openai-codex/new",surface:"responses"}];
+    const changed = [{id:"default/fast",target:"openai-codex/new",surface:"responses",metadata:{reasoning:true,contextWindow:272_000,maxTokens:32_000}}];
     const fetchImpl = vi.fn()
       .mockResolvedValueOnce({ok:true,json:async()=>({data:initial})})
       .mockResolvedValue({ok:true,json:async()=>({data:changed})});
     try {
       await registerProxyProvider(pi as never,{base:"http://p/v1",apiKey:"k",token:"k"},{
         fetchImpl:fetchImpl as never,
-        catalog:new Map([["openai-codex/new",{reasoning:true,contextWindow:272_000,maxTokens:32_000}]]),
       });
       const ctx = {isIdle:()=>true,model:{provider:"aiproxy",id:"default/fast"},hasUI:true,ui:{notify:vi.fn()},sessionManager:{getSessionId:()=>"s"}};
       const headerHook = pi.on.mock.calls.find(([name])=>name==="before_provider_headers")![1];
@@ -332,7 +273,7 @@ describe("automatic provider refresh", () => {
     const fetchImpl=vi.fn().mockResolvedValueOnce(modelsResponse).mockResolvedValue({ok:true,json:async()=>({data:[{}]})});
     const ctx={isIdle:()=>true,hasUI:true,ui:{notify:vi.fn()}};
     try {
-      await registerProxyProvider(pi as never,{base:"http://p/v1",apiKey:""},{fetchImpl:fetchImpl as never,catalog:new Map()});
+      await registerProxyProvider(pi as never,{base:"http://p/v1",apiKey:""},{fetchImpl:fetchImpl as never});
       await pi.on.mock.calls.find(([name])=>name==="session_start")?.[1]({},ctx);
       await vi.advanceTimersByTimeAsync(60_000);
       expect(pi.registerProvider).toHaveBeenCalledTimes(1);

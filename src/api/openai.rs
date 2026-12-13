@@ -46,18 +46,25 @@ pub async fn list_models(State(state): State<AppState>) -> axum::response::Respo
             .copied()
             .unwrap_or(false)
     };
+    let metadata = state.registry.metadata.snapshot();
     let models = state.registry.models();
     let aliases = state.registry.alias_models_from(&models);
     let mut data: Vec<Value> = models
         .into_iter()
         .filter(|m| listed(&m.id, m.free))
-        .map(|m| model_entry(m, None))
+        .map(|m| {
+            let meta = crate::model_metadata::lookup(&metadata, &m.id);
+            model_entry(m, None, meta)
+        })
         .collect();
     data.extend(
         aliases
             .into_iter()
             .filter(|(m, target)| listed(target, m.free))
-            .map(|(m, target)| model_entry(m, Some(target))),
+            .map(|(m, target)| {
+                let meta = crate::model_metadata::lookup(&metadata, &target);
+                model_entry(m, Some(target), meta)
+            }),
     );
     // Fake local-embeddings provider: config-driven, never discovered.
     for id in state.embeddings.model_ids() {
@@ -77,7 +84,11 @@ pub async fn list_models(State(state): State<AppState>) -> axum::response::Respo
         .into_response()
 }
 
-fn model_entry(model: Model, target: Option<String>) -> Value {
+fn model_entry(
+    model: Model,
+    target: Option<String>,
+    metadata: Option<&serde_json::Map<String, Value>>,
+) -> Value {
     let mut entry = json!({
         "id": model.id,
         "object": "model",
@@ -88,6 +99,9 @@ fn model_entry(model: Model, target: Option<String>) -> Value {
     });
     if let Some(target) = target {
         entry["target"] = json!(target);
+    }
+    if let Some(metadata) = metadata {
+        entry["metadata"] = json!(metadata);
     }
     if model.free {
         entry["free"] = json!(true);

@@ -75,7 +75,7 @@ impl OpenAiCodexProvider {
         self
     }
 
-    /// Override the `client_version` sent to the catalog (config `client_version:`).
+    /// YAML fallback for the `client_version` sent to the catalog.
     pub fn with_client_version(mut self, version: Option<String>) -> Self {
         self.client_version = version;
         self
@@ -90,7 +90,7 @@ impl OpenAiCodexProvider {
     }
 
     fn effective_client_version(&self) -> String {
-        self.codex_client_version().expect("Codex version").0
+        self.codex_client_version().expect("Codex version")
     }
 
     fn url(&self) -> String {
@@ -220,12 +220,16 @@ impl Provider for OpenAiCodexProvider {
         ModelSurface::Responses
     }
 
-    fn codex_client_version(&self) -> Option<(String, Option<String>)> {
-        let configured = self.versions.get(&self.id);
-        let effective = codex_oauth::resolve_client_version(
-            configured.as_deref().or(self.client_version.as_deref()),
-        );
-        Some((effective, configured))
+    fn needs_codex_release(&self) -> bool {
+        self.discover
+    }
+
+    fn codex_client_version(&self) -> Option<String> {
+        Some(
+            self.versions.latest().unwrap_or_else(|| {
+                codex_oauth::resolve_client_version(self.client_version.as_deref())
+            }),
+        )
     }
 
     async fn list_models(&self) -> Result<Vec<Model>, ProviderError> {

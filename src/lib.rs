@@ -11,6 +11,7 @@ pub mod mcp;
 mod mcp_admin;
 pub mod mcp_multiplexer;
 mod mcp_registry;
+mod model_metadata;
 mod model_visibility;
 pub mod pages;
 pub mod provider;

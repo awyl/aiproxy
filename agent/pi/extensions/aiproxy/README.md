@@ -168,12 +168,9 @@ Then `/models` → select `aiproxy/opencode-go/grok-4.6`.
 
 ## Notes
 
-- Model metadata (contextWindow, maxTokens, reasoning, thinkingLevelMap, cost,
-  compat) is resolved per `provider/modelId` from the **pi.dev catalog API**
-  (`/api/models/providers/<kind>`), with pi's local model store
-  (`models-store.json`) as fallback — so context sizes match what pi knows about
-  each model instead of defaulting to 128k. The resolved catalog is cached and
-  refreshed in the background.
+- Model capabilities come from the gateway's `/v1/models` response. The gateway
+  refreshes the pi.dev catalog in the background; the extension does not contact
+  pi.dev for aiproxy models. Upgrade the gateway before this extension.
 - `Input` defaults to `["text"]` — flip to include `"image"` per model if tested.
 - If the gateway is unreachable at startup, the extension warns and registers
   zero models — pi still starts.

@@ -40,7 +40,7 @@ async function harness(id: string, initialModels: ProxyModel[]) {
   });
   vi.stubGlobal("fetch", fetchImpl);
   const cfg = { base: "http://proxy/v1", apiKey: "" };
-  const targetOf = await registerProxyProvider(pi, cfg, { catalog: new Map(), fetchImpl: fetchImpl as typeof fetch });
+  const targetOf = await registerProxyProvider(pi, cfg, { fetchImpl: fetchImpl as typeof fetch });
   registerUsage(pi, cfg, targetOf);
   async function emit(event: string) {
     for (const handler of handlers.get(event) ?? []) await handler({}, ctx as unknown as ExtensionContext);
