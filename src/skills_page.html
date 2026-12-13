@@ -16,6 +16,11 @@ button:focus-visible,summary:focus-visible{outline:2px solid #64748b;outline-off
 button:disabled{opacity:.5;cursor:default}
 .primary{background:#334155;color:white;border-color:#334155}.primary:hover{background:#1e293b}
 #skills{margin:1.25rem 0}
+.skill-group{margin:1rem 0;padding:.8rem 1rem;border:1px solid #e2e8f0;border-radius:6px}
+.skill-group>div h2{margin:0;font-size:1.1rem}
+.skill-group>.skill-row:last-child{border-bottom:0}
+.group-choice{display:inline-block;width:auto;padding:0;margin-right:.35rem}
+#group-choices p{margin:.2rem 0;color:#64748b;font-size:.85rem}
 .skill-row{padding:1rem 0;border-bottom:1px solid #e5e7eb}
 .skill-heading{display:flex;align-items:center;gap:.65rem;min-width:0}
 .skill-name{margin:0;font-size:1rem;font-weight:600;overflow-wrap:anywhere}
@@ -60,6 +65,8 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}code{overflow-wrap:anywhere}
 <div id="import-selection" hidden><p id="server-warning" class="setup-reminder" hidden></p><pre id="server-preview" hidden></pre>
 <div id="skill-picker"><label for="skill-choice">Skill</label><select id="skill-choice" required></select>
 <p class="skill-description" id="skill-description"></p></div>
+<fieldset id="group-picker" hidden><legend>Skills to import together</legend>
+<button type="button" id="select-all-skills">Select all</button><div id="group-choices"></div></fieldset>
 <div id="pi-entry-row" hidden><label for="pi-entry">Pi extension</label><select id="pi-entry"></select></div>
 <label for="import-note">Note to agents</label><textarea id="import-note" rows="3" placeholder="Local setup or extra guidance (optional)"></textarea>
 <div class="form-actions"><button class="primary" id="stage-import">Import as draft</button></div></div></form></details>
@@ -151,8 +158,12 @@ el('find-skills').onclick=()=>{
   const {skills,server,server_warning}=result;
   discovery={url,commit:result.commit,skills,server};
   const picker=el('skill-choice'); picker.replaceChildren();
-  picker.disabled=Boolean(server);
-  el('skill-picker').hidden=Boolean(server) || !skills.length;
+  const multi=!server && new Set(skills.map(skill=>skill.name)).size>1;
+  picker.disabled=Boolean(server) || multi;
+  el('skill-picker').hidden=Boolean(server) || multi || !skills.length;
+  el('group-picker').hidden=!multi;
+  el('group-choices').replaceChildren();
+  if (multi) addGroupChoices(skills);
   el('stage-import').disabled=!server && !skills.length;
   el('server-preview').hidden=!server;
   el('server-preview').textContent=server ? server.name+' · '+(server.path ?? 'No upstream instructions selected')+'\n'+JSON.stringify(server.recipe,null,2) : '';
@@ -161,7 +172,7 @@ el('find-skills').onclick=()=>{
   const placeholder=create('option','Choose a skill'); placeholder.value=''; picker.append(placeholder);
   result.skills.forEach((skill,index)=>{const option=create('option',skill.name+' — '+skill.path); option.value=String(index); picker.append(option);});
   picker.onchange(); el('import-selection').hidden=false;
-  return server ? 'Review the Pi install recipe before staging.' : skills.length ? 'Choose a skill to import.' : 'No skill instructions found.';
+  return server ? 'Review the Pi install recipe before staging.' : multi ? 'Choose skills to import together.' : skills.length ? 'Choose a skill to import.' : 'No skill instructions found.';
  });
 };
 el('skill-choice').onchange=()=>{
@@ -172,18 +183,64 @@ el('skill-choice').onchange=()=>{
  if(entries.length>1){const option=create('option','Choose a Pi extension');option.value='';picker.append(option);}
  for(const entry of entries){const option=create('option',entry);option.value=entry;picker.append(option);}
 };
+function addGroupChoices(skills) {
+ for (const skill of skills) {
+  const row=create('div',''), label=create('label',''), box=create('input','');
+  box.type='checkbox'; box.className='group-choice'; box.value=skill.name;
+  label.append(box,document.createTextNode(' '+skill.name+' — '+skill.path));
+  row.append(label);
+  if (skill.description) row.append(create('p',skill.description));
+  const entries=skill.pi_entries ?? [];
+  const entry=create('select','');
+  entry.setAttribute('aria-label','Pi extension for '+skill.name);
+  if (entries.length>1) entry.append(new Option('Choose a Pi extension',''));
+  for (const path of entries) entry.append(new Option(path,path));
+  entry.disabled=true;
+  if (entries.length) row.append(entry);
+  box.onchange=()=>{
+   if (box.checked) for (const other of el('group-choices').querySelectorAll('.group-choice')) {
+    if (other!==box && other.value===box.value && other.checked) {other.checked=false; other.onchange();}
+   }
+   entry.disabled=!box.checked;
+  };
+  el('group-choices').append(row);
+ }
+}
+el('select-all-skills').onclick=()=>{
+ const selected=new Set();
+ for (const box of el('group-choices').querySelectorAll('.group-choice')) {
+  box.checked=!selected.has(box.value);
+  if (box.checked) selected.add(box.value);
+  box.onchange();
+ }
+};
+function finishImport() {
+ el('import').reset(); clearDiscovery(); el('import-panel').open=false;
+}
 el('import').onsubmit=event=>{
  event.preventDefault();
  const server=discovery?.server;
+ if (discovery && !el('group-picker').hidden && discovery.url===el('folder').value.trim()) {
+  const skills=[];
+  for (const [index,box] of [...el('group-choices').querySelectorAll('.group-choice')].entries()) {
+   if (!box.checked) continue;
+   const {name,path,pi_entries}=discovery.skills[index];
+   const pi_entry=box.closest('div').querySelector('select')?.value;
+   if (pi_entries?.length && !pi_entry) {el('status').textContent='Choose a Pi extension for '+name+'.'; return;}
+   skills.push({name,path,...(pi_entry ? {pi_entry} : {})});
+  }
+  if (!skills.length) {el('status').textContent='Select at least one skill.'; return;}
+  const {url,commit}=discovery, note=el('import-note').value || null;
+  request('/api/skills/import-group',{url,commit,skills,note},'Import staged for group review.',finishImport);
+  return;
+ }
  const choice=el('skill-choice').value, selected=server || (choice!=='' && discovery?.skills[choice]);
  if (!selected || discovery.url!==el('folder').value.trim()) {
   el('status').textContent='Click Find skills and choose a skill first.'; return;
  }
   const pi_entry=server ? '' : el('pi-entry').value;
   if(selected.pi_entries?.length && !pi_entry){el('status').textContent='Choose a Pi extension first.';return;}
- request('/api/skills/import',{url:discovery.url,commit:discovery.commit,path:selected.path ?? '.',name:selected.name,server:Boolean(server),note:el('import-note').value || null,...(pi_entry ? {pi_entry} : {})},'Import staged for review.',()=>{
-  el('import').reset(); clearDiscovery(); el('import-panel').open=false;
- });
+ request('/api/skills/import',{url:discovery.url,commit:discovery.commit,path:selected.path ?? '.',name:selected.name,server:Boolean(server),note:el('import-note').value || null,...(pi_entry ? {pi_entry} : {})},'Import staged for review.',finishImport);
 };
 function appendValue(panel,label,value) {
  panel.append(create('strong',label),create('pre',value ?? '(none)'));
@@ -252,6 +309,56 @@ function iconButton(action,label,icon,handler) {
  button.type='button'; button.onclick=handler;
  return button;
 }
+function sourceOf(skill) {return (skill.published ?? skill.draft).source;}
+function repoKey(skill) {
+ const source=sourceOf(skill);
+ return source?.owner && source?.repo ? (source.owner+'/'+source.repo).toLowerCase() : null;
+}
+function publishFields(draft) {
+ return {base_revision:draft.base_revision,draft_revision:draft.id,
+         ...(draft.pi_hook ? {hook_sha256:draft.pi_hook.sha256} : {}),
+         ...(draft.install ? {install_sha256:draft.install.sha256} : {})};
+}
+function groupCard(key,members) {
+ const card=create('section',''); card.className='skill-group';
+ const heading=create('div',''); heading.className='skill-heading';
+ const repo=sourceOf(members[0][1]).repo;
+ heading.append(create('h2',repo.charAt(0).toUpperCase()+repo.slice(1)),create('span',key));
+ const api='/api/skills/groups/'+key.split('/').map(encodeURIComponent).join('/');
+ const drafts=members.filter(([,skill])=>skill.draft);
+ if (drafts.length) {
+  const panel=create('details','');
+  panel.append(create('summary','Review '+drafts.length+' draft'+(drafts.length===1?'':'s')));
+  heading.append(iconButton('review-group','Review group drafts','review',()=>{panel.open=!panel.open;}));
+  panel.addEventListener('toggle',()=>{
+   if (!panel.open || panel.childElementCount!==1) return;
+   for (const [name,{published,draft}] of drafts) {
+    const member=create('details','');
+    member.append(create('summary',name));
+    member.addEventListener('toggle',()=>{
+     if (member.open && member.childElementCount===1) review(member,published,draft);
+    });
+    panel.append(member);
+   }
+   const send=action=>request(api+'/actions',{actions:Object.fromEntries(drafts.map(([name,{draft}])=>
+    [name,{action,...(action==='publish'?publishFields(draft):{draft_revision:draft.id})}]))},'Saved.');
+   panel.append(iconButton('publish-group','Publish reviewed group','publish',()=>{
+    if (!panel.open) return;
+    const unreviewed=[...panel.querySelectorAll(':scope > details')].some((member,i)=>{
+     const {published,draft}=drafts[i][1];
+     return (draft.pi_hook || draft.install || published?.install) && member.childElementCount===1;
+    });
+    if (unreviewed) {el('status').textContent='Open each executable draft before approving the group.'; return;}
+    send('publish');
+   }),iconButton('reject-group','Reject group drafts','reject',()=>send('reject')));
+  });
+  card.append(heading,panel);
+ } else {
+  heading.append(iconButton('check-group','Check group for updates','update',()=>request(api+'/check-update',{},'Group update staged.')));
+  card.append(heading);
+ }
+ return card;
+}
 function render(skills) {
  if (editing) reset();
  const installPanel=el('install-panel');
@@ -262,7 +369,22 @@ function render(skills) {
  el('workspace').hidden=false;
  el('skills').replaceChildren();
  if (!Object.keys(skills).length) {const empty=create('p','No skills yet. Create one or import from GitHub below.'); empty.className='empty'; el('skills').append(empty);}
- for (const [name, skill] of Object.entries(skills)) {
+ const entries=Object.entries(skills), groups=new Map(), cards=new Map();
+ for (const pair of entries) {
+  const key=repoKey(pair[1]);
+  if (key) {
+   if (!groups.has(key)) groups.set(key,[]);
+   groups.get(key).push(pair);
+  }
+ }
+ for (const [name, skill] of entries) {
+  const key=repoKey(skill), members=groups.get(key);
+  const grouped=members?.length>1;
+  if (grouped && !cards.has(key)) {
+   const group=groupCard(key,members);
+   cards.set(key,group);
+   el('skills').append(group);
+  }
   const {published:p,draft:d}=skill, revision=p?.id ?? null, draft_revision=d?.id ?? null;
   const card=create('article',''); card.className='skill-row';
   const heading=create('div',''); heading.className='skill-heading';
@@ -314,7 +436,7 @@ function render(skills) {
    el('install-recipe').focus();
   });
   }
-  if (d) {
+  if (d && !grouped) {
    const panel=create('details',''); panel.className='skill-review'; panel.append(create('summary','Review draft · revision '+draft_revision));
    let reviewed=false;
    panel.addEventListener('toggle',()=>{
@@ -326,7 +448,7 @@ function render(skills) {
    reviewActions.append(
      iconButton('publish',d.pi_hook || d.install?'Approve code & publish':'Publish reviewed draft','publish',()=>{
       if((d.pi_hook || d.install || p?.install) && (!panel.open || !reviewed)) return;
-      apply(name,'publish',{base_revision:d.base_revision,draft_revision,...(d.pi_hook?{hook_sha256:d.pi_hook.sha256}:{}),...(d.install?{install_sha256:d.install.sha256}:{})});
+      apply(name,'publish',publishFields(d));
      }),
     iconButton('reject','Reject draft','reject',()=>apply(name,'reject',{draft_revision}))
    ); panel.append(reviewActions);
@@ -334,10 +456,10 @@ function render(skills) {
   if (p) {
    button('set_enabled',skill.enabled?'Disable':'Enable',skill.enabled?'disable':'enable',()=>apply(name,'set_enabled',{revision,enabled:!skill.enabled}));
    if (skill.previous) button('rollback','Rollback','rollback',()=>{if(confirm('Publish the previous revision of '+name+'?')) apply(name,'rollback',{revision});});
-   if (p.source && !d) button('check-update','Check for update','update',()=>request(endpoint(name,'check-update'),{revision},'Update staged.'));
+   if (p.source && !d && !grouped) button('check-update','Check for update','update',()=>request(endpoint(name,'check-update'),{revision},'Update staged.'));
   }
   button('remove','Remove permanently','remove',()=>{if(confirm('Permanently remove '+name+' and all its revisions?')) apply(name,'remove',{revision,draft_revision},reset);});
-  el('skills').append(card);
+  (grouped ? cards.get(key) : el('skills')).append(card);
  }
 }
 request('/api/skills', null, 'Skills loaded.');

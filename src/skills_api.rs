@@ -10,7 +10,7 @@ use axum::{
     routing::{get, post},
 };
 use serde_json::json;
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 pub(crate) fn router(
     store: Arc<SkillsStore>,
@@ -26,6 +26,15 @@ pub(crate) fn router(
         .route("/api/skills/{name}/actions", post(apply))
         .route("/api/skills/discover", post(discover))
         .route("/api/skills/import", post(import))
+        .route("/api/skills/import-group", post(import_group))
+        .route(
+            "/api/skills/groups/{owner}/{repo}/check-update",
+            post(check_group),
+        )
+        .route(
+            "/api/skills/groups/{owner}/{repo}/actions",
+            post(apply_group),
+        )
         .route("/api/skills/{name}/check-update", post(check_update))
         .layer(Extension(github))
         .layer(Extension(draft_tokens))
@@ -164,6 +173,243 @@ async fn import(
         .await?;
     stage(store, imported, None, req.note).await
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Selection {
+    path: String,
+    name: String,
+    pi_entry: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GroupImport {
+    url: String,
+    commit: String,
+    skills: Vec<Selection>,
+    note: Option<String>,
+}
+
+fn group_members<'a>(
+    state: &'a AdminSnapshot,
+    owner: &str,
+    repo: &str,
+) -> impl Iterator<Item = (&'a String, &'a crate::skills::Skill)> {
+    state.skills.iter().filter(move |(_, skill)| {
+        skill
+            .published
+            .as_ref()
+            .or(skill.draft.as_ref())
+            .and_then(|revision| revision.source.as_ref())
+            .is_some_and(|source| {
+                source.owner.eq_ignore_ascii_case(owner) && source.repo.eq_ignore_ascii_case(repo)
+            })
+    })
+}
+
+async fn group_write(
+    store: Arc<SkillsStore>,
+    run: impl FnOnce(&mut AdminSnapshot) -> Result<bool, SkillsError> + Send + 'static,
+) -> Result<AdminSnapshot, ApiError> {
+    Ok(tokio::task::spawn_blocking(move || store.transaction(run))
+        .await
+        .map_err(|_| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "skill write failed".into(),
+            )
+        })??)
+}
+
+async fn import_group(
+    State(store): State<Arc<SkillsStore>>,
+    Extension(github): Extension<Github>,
+    Json(req): Json<GroupImport>,
+) -> Result<Json<AdminSnapshot>, ApiError> {
+    if req.skills.is_empty() || req.skills.len() > 64 {
+        return Err(ImportError::Invalid("Select 1–64 skills.").into());
+    }
+    let mut distinct = std::collections::BTreeSet::new();
+    if !req.skills.iter().all(|s| distinct.insert(&s.name)) {
+        return Err(ImportError::Invalid("Choose only one folder for each skill name.").into());
+    }
+    let mut imported = Vec::new();
+    for selection in req.skills {
+        imported.push(
+            github
+                .import(
+                    &req.url,
+                    &req.commit,
+                    &selection.path,
+                    &selection.name,
+                    selection.pi_entry,
+                    Some(false),
+                )
+                .await?,
+        );
+    }
+    Ok(Json(
+        group_write(store, move |state| {
+            for skill in imported {
+                if state.skills.contains_key(&skill.name) {
+                    return Err(SkillsError::Conflict);
+                }
+                SkillsStore::stage_import_to(
+                    state,
+                    &skill.name,
+                    skill.files,
+                    skill.source,
+                    None,
+                    req.note.clone(),
+                    skill.install,
+                )?;
+                SkillsStore::advance(state)?;
+            }
+            Ok(true)
+        })
+        .await?,
+    ))
+}
+
+fn same_contents(published: &crate::skills::Snapshot, imported: &Imported) -> bool {
+    imported
+        .install
+        .as_ref()
+        .is_none_or(|install| published.install.as_ref() == Some(install))
+        && published.files.len() == imported.files.len()
+        && imported.files.iter().all(|(path, file)| {
+            published
+                .files
+                .get(path)
+                .is_some_and(|old| old.data == file.data && old.executable == file.executable)
+        })
+}
+
+async fn check_group(
+    State(store): State<Arc<SkillsStore>>,
+    Extension(github): Extension<Github>,
+    Path((owner, repo)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let before = store.admin_snapshot();
+    let members = group_members(&before, &owner, &repo).collect::<Vec<_>>();
+    let first = members.first().ok_or(SkillsError::Unavailable)?;
+    let source = first
+        .1
+        .published
+        .as_ref()
+        .and_then(|snapshot| snapshot.source.as_ref())
+        .ok_or(SkillsError::Conflict)?;
+    if members.iter().any(|(_, skill)| {
+        skill.draft.is_some()
+            || skill
+                .published
+                .as_ref()
+                .and_then(|p| p.source.as_ref())
+                .is_none_or(|s| {
+                    (!s.tracks_default && s.tracked_ref.is_none())
+                        || s.tracked_ref != source.tracked_ref
+                })
+    }) {
+        return Err(ImportError::Invalid(
+            "Finish pending reviews first. Group updates require one shared tracked ref.",
+        )
+        .into());
+    }
+    let commit = github.resolve_update(source).await?;
+    let mut changed = Vec::new();
+    let mut expected = BTreeMap::new();
+    for (name, skill) in members {
+        let published = skill.published.as_ref().unwrap();
+        expected.insert(name.clone(), published.id);
+        let imported = github
+            .fetch_at(published.source.clone().unwrap(), name, &commit)
+            .await?;
+        if !same_contents(published, &imported) {
+            changed.push((published.id, imported));
+        }
+    }
+    let unchanged = changed.is_empty();
+    let now = group_write(store, move |state| {
+        let actual = group_members(state, &owner, &repo)
+            .map(|(name, skill)| {
+                let revision = skill
+                    .published
+                    .as_ref()
+                    .filter(|_| skill.draft.is_none())
+                    .ok_or(SkillsError::Conflict)?;
+                Ok((name.clone(), revision.id))
+            })
+            .collect::<Result<BTreeMap<_, _>, SkillsError>>()?;
+        if actual != expected {
+            return Err(SkillsError::Conflict);
+        }
+        for (base, skill) in changed {
+            SkillsStore::stage_import_to(
+                state,
+                &skill.name,
+                skill.files,
+                skill.source,
+                Some(base),
+                None,
+                skill.install,
+            )?;
+            SkillsStore::advance(state)?;
+        }
+        Ok(!unchanged)
+    })
+    .await?;
+    if unchanged {
+        return Ok(
+            Json(json!({"skills":now.skills,"message":"No skill changes."})).into_response(),
+        );
+    }
+    Ok(Json(now).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GroupActions {
+    actions: BTreeMap<String, Action>,
+}
+
+async fn apply_group(
+    State(store): State<Arc<SkillsStore>>,
+    Path((owner, repo)): Path<(String, String)>,
+    Json(req): Json<GroupActions>,
+) -> Result<Json<AdminSnapshot>, ApiError> {
+    Ok(Json(
+        group_write(store, move |state| {
+            let drafts = group_members(state, &owner, &repo)
+                .filter(|(_, skill)| skill.draft.is_some())
+                .map(|(name, _)| name)
+                .collect::<std::collections::BTreeSet<_>>();
+            if drafts.is_empty() || drafts != req.actions.keys().collect() {
+                return Err(SkillsError::Conflict);
+            }
+            let publish = req
+                .actions
+                .values()
+                .all(|a| matches!(a, Action::Publish { .. }));
+            if !publish
+                && !req
+                    .actions
+                    .values()
+                    .all(|a| matches!(a, Action::Reject { .. }))
+            {
+                return Err(SkillsError::Invalid(
+                    "Expected publish or reject for every draft.",
+                ));
+            }
+            for (name, action) in req.actions {
+                SkillsStore::apply_to(state, &name, action)?;
+                SkillsStore::advance(state)?;
+            }
+            Ok(true)
+        })
+        .await?,
+    ))
+}
+
 async fn check_update(
     State(store): State<Arc<SkillsStore>>,
     Extension(github): Extension<Github>,
@@ -186,22 +432,11 @@ async fn check_update(
         )
         .into());
     }
-    let imported = github.fetch(source.clone(), &name).await?;
+    let imported = github.fetch(source, &name).await?;
     if name != imported.name {
         return Err(ImportError::Invalid("upstream changed the skill name").into());
     }
-    if imported
-        .install
-        .as_ref()
-        .is_none_or(|install| published.install.as_ref() == Some(install))
-        && published.files.len() == imported.files.len()
-        && imported.files.iter().all(|(path, file)| {
-            published
-                .files
-                .get(path)
-                .is_some_and(|old| old.data == file.data && old.executable == file.executable)
-        })
-    {
+    if same_contents(published, &imported) {
         let now = store.admin_snapshot();
         if now.skills.get(&name).is_none_or(|s| {
             s.draft.is_some() || s.published.as_ref().map(|p| p.id) != Some(req.revision)

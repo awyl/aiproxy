@@ -350,111 +350,116 @@ impl SkillsStore {
         })
     }
     pub fn apply(&self, name: &str, action: Action) -> Result<AdminSnapshot, SkillsError> {
-        self.change(name, |state| {
-            let id = state.next_id;
-            if let Action::SaveTextDraft {
+        self.change(name, |state| Self::apply_to(state, name, action))
+    }
+
+    pub(crate) fn apply_to(
+        state: &mut AdminSnapshot,
+        name: &str,
+        action: Action,
+    ) -> Result<(), SkillsError> {
+        let id = state.next_id;
+        if let Action::SaveTextDraft {
+            content,
+            note,
+            base_revision,
+            expected_draft_revision,
+        } = action
+        {
+            return stage_text(
+                state,
+                name,
                 content,
-                note,
+                Some(note),
                 base_revision,
                 expected_draft_revision,
-            } = action
-            {
-                return stage_text(
-                    state,
-                    name,
-                    content,
-                    Some(note),
-                    base_revision,
-                    expected_draft_revision,
-                );
+            );
+        }
+        let skill = state.skills.get_mut(name).ok_or(SkillsError::Unavailable)?;
+        let published = skill.published.as_ref().map(|p| p.id);
+        let draft = skill.draft.as_ref().map(|p| p.id);
+        match action {
+            Action::SaveTextDraft { .. } => unreachable!(),
+            Action::SetInstallDraft {
+                recipe,
+                base_revision,
+                expected_draft_revision,
+            } => {
+                check(base_revision, published)?;
+                check(expected_draft_revision, draft)?;
+                let current = skill
+                    .draft
+                    .as_ref()
+                    .or(skill.published.as_ref())
+                    .ok_or(SkillsError::Unavailable)?;
+                if current.source.is_some() {
+                    return Err(invalid(
+                        "GitHub-imported skills are read-only; check for an upstream update",
+                    ));
+                }
+                let mut next = current.clone();
+                if draft.is_some() {
+                    check(base_revision, next.base_revision)?;
+                }
+                next.id = id;
+                next.base_revision = published;
+                next.install = recipe.map(InstallRecipe::approve).transpose()?;
+                skill.draft = Some(next);
             }
-            let skill = state.skills.get_mut(name).ok_or(SkillsError::Unavailable)?;
-            let published = skill.published.as_ref().map(|p| p.id);
-            let draft = skill.draft.as_ref().map(|p| p.id);
-            match action {
-                Action::SaveTextDraft { .. } => unreachable!(),
-                Action::SetInstallDraft {
-                    recipe,
-                    base_revision,
-                    expected_draft_revision,
-                } => {
-                    check(base_revision, published)?;
-                    check(expected_draft_revision, draft)?;
-                    let current = skill
-                        .draft
-                        .as_ref()
-                        .or(skill.published.as_ref())
-                        .ok_or(SkillsError::Unavailable)?;
-                    if current.source.is_some() {
-                        return Err(invalid(
-                            "GitHub-imported skills are read-only; check for an upstream update",
-                        ));
-                    }
-                    let mut next = current.clone();
-                    if draft.is_some() {
-                        check(base_revision, next.base_revision)?;
-                    }
-                    next.id = id;
-                    next.base_revision = published;
-                    next.install = recipe.map(InstallRecipe::approve).transpose()?;
-                    skill.draft = Some(next);
+            Action::Publish {
+                draft_revision,
+                base_revision,
+                hook_sha256,
+                install_sha256,
+            } => {
+                let mut next = skill
+                    .draft
+                    .as_ref()
+                    .filter(|d| {
+                        d.id == draft_revision
+                            && d.base_revision == base_revision
+                            && published == base_revision
+                    })
+                    .ok_or(SkillsError::Conflict)?
+                    .clone();
+                if next.pi_hook.as_ref().map(|hook| hook.sha256.as_str()) != hook_sha256.as_deref()
+                    || next.install.as_ref().map(|install| install.sha256.as_str())
+                        != install_sha256.as_deref()
+                {
+                    return Err(SkillsError::Conflict);
                 }
-                Action::Publish {
-                    draft_revision,
-                    base_revision,
-                    hook_sha256,
-                    install_sha256,
-                } => {
-                    let mut next = skill
-                        .draft
-                        .as_ref()
-                        .filter(|d| {
-                            d.id == draft_revision
-                                && d.base_revision == base_revision
-                                && published == base_revision
-                        })
-                        .ok_or(SkillsError::Conflict)?
-                        .clone();
-                    if next.pi_hook.as_ref().map(|hook| hook.sha256.as_str())
-                        != hook_sha256.as_deref()
-                        || next.install.as_ref().map(|install| install.sha256.as_str())
-                            != install_sha256.as_deref()
-                    {
-                        return Err(SkillsError::Conflict);
-                    }
-                    next.id = id;
-                    skill.previous = skill.published.replace(next);
-                    skill.draft = None;
-                }
-                Action::Reject { draft_revision } => {
-                    check(Some(draft_revision), draft)?;
-                    skill.draft = None;
-                    if published.is_none() {
-                        state.skills.remove(name);
-                    }
-                }
-                Action::SetEnabled { revision, enabled } => {
-                    check(Some(revision), published)?;
-                    skill.enabled = enabled;
-                }
-                Action::Rollback { revision } => {
-                    check(Some(revision), published)?;
-                    let mut p = skill.previous.take().ok_or(SkillsError::Unavailable)?;
-                    p.id = id;
-                    p.base_revision = published;
-                    skill.previous = skill.published.replace(p);
-                }
-                Action::Remove {
-                    revision,
-                    draft_revision,
-                } => {
-                    check(revision, published)?;
-                    check(draft_revision, draft)?;
+                next.id = id;
+                skill.previous = skill.published.replace(next);
+                skill.draft = None;
+            }
+            Action::Reject { draft_revision } => {
+                check(Some(draft_revision), draft)?;
+                skill.draft = None;
+                if published.is_none() {
                     state.skills.remove(name);
                 }
             }
-            Ok(())
-        })
+            Action::SetEnabled { revision, enabled } => {
+                check(Some(revision), published)?;
+                skill.enabled = enabled;
+            }
+            Action::Rollback { revision } => {
+                check(Some(revision), published)?;
+                let mut p = skill.previous.take().ok_or(SkillsError::Unavailable)?;
+                p.id = id;
+                p.base_revision = published;
+                skill.previous = skill.published.replace(p);
+            }
+            Action::Remove {
+                revision,
+                draft_revision,
+            } => {
+                check(revision, published)?;
+                check(draft_revision, draft)?;
+                state.skills.remove(name);
+            }
+        }
+        Ok(())
     }
     pub fn save_agent_draft(
         &self,
@@ -495,22 +500,41 @@ impl SkillsStore {
         note: Option<String>,
         install: Option<ApprovedInstall>,
     ) -> Result<AdminSnapshot, SkillsError> {
+        self.change(name, |state| {
+            Self::stage_import_to(state, name, files, source, base, note, install)
+        })
+    }
+
+    pub(crate) fn stage_import_to(
+        state: &mut AdminSnapshot,
+        name: &str,
+        files: Files,
+        source: Source,
+        base: Option<u64>,
+        note: Option<String>,
+        install: Option<ApprovedInstall>,
+    ) -> Result<(), SkillsError> {
         if let Some(install) = &install
             && install.recipe.validated_digest()? != install.sha256
         {
             return Err(invalid("invalid install recipe digest"));
         }
-        self.change(name, |state| {
-            let id = state.next_id;
-            let skill = draft_target(state, name, base, None)?;
-            let note = note.or_else(|| skill.published.as_ref().and_then(|p| p.note.clone()));
-            let mut next = snapshot(name, id, base, files, note, Some(source))?;
-            next.install =
-                install.or_else(|| skill.published.as_ref().and_then(|p| p.install.clone()));
-            skill.draft = Some(next);
-            Ok(())
-        })
+        let id = state.next_id;
+        let skill = draft_target(state, name, base, None)?;
+        let note = note.or_else(|| skill.published.as_ref().and_then(|p| p.note.clone()));
+        let mut next = snapshot(name, id, base, files, note, Some(source))?;
+        next.install = install.or_else(|| skill.published.as_ref().and_then(|p| p.install.clone()));
+        skill.draft = Some(next);
+        Ok(())
     }
+    pub(crate) fn advance(state: &mut AdminSnapshot) -> Result<(), SkillsError> {
+        state.next_id = state
+            .next_id
+            .checked_add(1)
+            .ok_or(invalid("revision IDs exhausted"))?;
+        Ok(())
+    }
+
     fn change(
         &self,
         name: &str,
@@ -519,13 +543,22 @@ impl SkillsStore {
         if !valid_name(name) {
             return Err(invalid("invalid skill name"));
         }
+        self.transaction(|state| {
+            operation(state)?;
+            Self::advance(state)?;
+            Ok(true)
+        })
+    }
+
+    pub(crate) fn transaction(
+        &self,
+        operation: impl FnOnce(&mut AdminSnapshot) -> Result<bool, SkillsError>,
+    ) -> Result<AdminSnapshot, SkillsError> {
         let mut live = self.state.lock().unwrap();
         let mut candidate = live.clone();
-        operation(&mut candidate)?;
-        candidate.next_id = candidate
-            .next_id
-            .checked_add(1)
-            .ok_or(invalid("revision IDs exhausted"))?;
+        if !operation(&mut candidate)? {
+            return Ok(candidate);
+        }
         if serde_json::to_vec_pretty(&candidate)
             .map_err(|e| SkillsError::Persist(e.into()))?
             .len()

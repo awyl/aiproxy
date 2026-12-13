@@ -186,12 +186,8 @@ impl ModelRegistry {
         {
             self.codex_versions.refresh().await;
         }
-        self.refresh_matching().await
-    }
-
-    async fn refresh_matching(&self) -> Vec<RefreshOutcome> {
         let mut set = JoinSet::new();
-        for p in self.providers.iter() {
+        for p in &self.providers {
             let p = p.clone();
             set.spawn(async move {
                 // NVIDIA also fetches a filtered web catalog and its remaining

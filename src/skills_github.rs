@@ -175,7 +175,7 @@ impl Github {
         source.commit = commit.into();
         source.pi_entry = pi_entry;
         source.server_manifest = server;
-        self.copy(source, name, false).await
+        self.copy(source, name, false, None).await
     }
 
     pub async fn fetch(&self, source: Source, name: &str) -> Result<Imported, ImportError> {
@@ -184,7 +184,34 @@ impl Github {
                 "This skill is commit-pinned and has no moving update ref.",
             ));
         }
-        self.copy(source, name, true).await
+        self.copy(source, name, true, None).await
+    }
+
+    pub(crate) async fn resolve_update(&self, source: &Source) -> Result<String, ImportError> {
+        #[derive(Deserialize)]
+        struct Revision {
+            commit: String,
+        }
+        let result: Revision = self
+            .run(json!({
+                "action":"resolve",
+                "url":format!("https://github.com/{}/{}", source.owner, source.repo),
+                "ref":source.tracked_ref,
+            }))
+            .await?;
+        if !sha(&result.commit) {
+            return Err(ImportError::Upstream("Invalid resolved commit.".into()));
+        }
+        Ok(result.commit)
+    }
+
+    pub(crate) async fn fetch_at(
+        &self,
+        source: Source,
+        name: &str,
+        commit: &str,
+    ) -> Result<Imported, ImportError> {
+        self.copy(source, name, true, Some(commit)).await
     }
 
     async fn copy(
@@ -192,6 +219,7 @@ impl Github {
         mut source: Source,
         name: &str,
         update: bool,
+        pinned_commit: Option<&str>,
     ) -> Result<Imported, ImportError> {
         if !slug(&source.owner)
             || !slug(&source.repo)
@@ -213,13 +241,14 @@ impl Github {
             .run(json!({
                 "action":if update {"update"} else {"import"},
                 "url":format!("https://github.com/{}/{}",source.owner,source.repo),
-                "commit":source.commit, "ref":source.tracked_ref,
+                "commit":source.commit, "ref":source.tracked_ref, "pinned_commit":pinned_commit,
                 "path":source.folder, "name":name, "pi_entry":source.pi_entry, "server":source.server_manifest,
             }))
             .await?;
         if copied.name != name
             || !sha(&copied.commit)
             || (!update && copied.commit != source.commit)
+            || pinned_commit.is_some_and(|commit| copied.commit != commit)
         {
             return Err(ImportError::Upstream(
                 "Skill name or commit did not match the selection.".into(),
@@ -409,7 +438,9 @@ const commit='a'.repeat(40);
 if(input.action==='discover'){
  console.log(JSON.stringify({commit,skills:[{name:'example',description:'Example',path:'skill',...(mode==='hook'?{pi_entries:['pi/hook.ts']}:{} )}]}));
 }else{
- const data=Buffer.from('---\nname: example\ndescription: Example\n---\nBODY-TEST\n').toString('base64');
+ if(input.action==='resolve'){console.log(JSON.stringify({commit:'b'.repeat(40)}));process.exit(0);}
+ const name=input.name;
+ const data=Buffer.from('---\nname: '+name+'\ndescription: Example\n---\nBODY-TEST\n').toString('base64');
  const files={'SKILL.md':{data,executable:false,blob:null}};
  if(mode.startsWith('recipe')){
    const recipe={package:'example-server',version:mode==='recipe2'?'2.0.0':'1.0.0',
@@ -417,12 +448,12 @@ if(input.action==='discover'){
    console.log(JSON.stringify({name:'example',commit,files,...(input.server!==false && {recipe})}));
    process.exit(0);
  }
- if(mode==='old') files['whole-app.md']={data:Buffer.from('Companion').toString('base64'),executable:false,blob:null};
+ if(mode==='old' || (mode==='group-update' && name==='second')) files['whole-app.md']={data:Buffer.from('Companion').toString('base64'),executable:false,blob:null};
  if(input.pi_entry==='pi/hook.ts'){
   const hook={entry:input.pi_entry,skill_path:'skill/SKILL.md'};
   const code=Buffer.from('export default function(){ /* '+mode+' */ }').toString('base64');
   console.log(JSON.stringify({name:'example',commit,files:{'skill/SKILL.md':files['SKILL.md'],'pi/hook.ts':{data:code,executable:false}},hook}));
- } else console.log(JSON.stringify({name:'example',commit,files}));
+ } else console.log(JSON.stringify({name,commit:input.pinned_commit ?? commit,files}));
 }
 "#).unwrap();
         let importer = Github {
@@ -453,6 +484,67 @@ if(input.action==='discover'){
                 .unwrap_or_else(|_| json!(String::from_utf8_lossy(&bytes))),
         )
     }
+    #[tokio::test]
+    async fn group_import_stages_together_and_members_keep_their_load_names() {
+        let (dir, github) = fixture();
+        let store = Arc::new(SkillsStore::open(dir.path().join("store.json")).unwrap());
+        let app = crate::skills_api::router(store.clone(), Default::default(), github);
+        let import = json!({"url":"https://github.com/test/repo","commit":COMMIT,"skills":[
+            {"name":"example","path":"skill"},{"name":"second","path":"second"}
+        ]});
+        let (status, staged) = request(&app, "/api/skills/import-group", import.clone()).await;
+        assert_eq!(status, 200, "{staged}");
+        let publish = |bad| {
+            json!({"actions":{
+                "example":{"action":"publish","draft_revision":staged["skills"]["example"]["draft"]["id"],"base_revision":null},
+                "second":{"action":"publish","draft_revision":if bad {json!(999)} else {staged["skills"]["second"]["draft"]["id"].clone()},"base_revision":null}
+            }})
+        };
+        assert_eq!(
+            request(&app, "/api/skills/groups/test/repo/actions", publish(true))
+                .await
+                .0,
+            409
+        );
+        assert!(store.admin_snapshot().skills["example"].published.is_none());
+        assert_eq!(
+            request(&app, "/api/skills/groups/test/repo/actions", publish(false))
+                .await
+                .0,
+            200
+        );
+        for name in ["example", "second"] {
+            let rev = store.admin_snapshot().skills[name]
+                .published
+                .as_ref()
+                .unwrap()
+                .id;
+            store
+                .apply(
+                    name,
+                    Action::SetEnabled {
+                        revision: rev,
+                        enabled: true,
+                    },
+                )
+                .unwrap();
+            assert!(store.load(name).is_ok());
+        }
+        assert_eq!(
+            request(&app, "/api/skills/import-group", import).await.0,
+            409
+        );
+        std::fs::write(dir.path().join("mode"), "group-update").unwrap();
+        let (status, updated) =
+            request(&app, "/api/skills/groups/test/repo/check-update", json!({})).await;
+        assert_eq!(status, 200, "{updated}");
+        assert_eq!(
+            updated["skills"]["example"]["draft"]["source"]["commit"],
+            "b".repeat(40)
+        );
+        assert!(updated["skills"]["second"]["draft"].is_null());
+    }
+
     #[tokio::test]
     async fn manifest_recipe_updates_stage_without_markdown_changes() {
         let (dir, github) = fixture();

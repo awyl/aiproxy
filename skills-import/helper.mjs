@@ -14,6 +14,8 @@ const slug = value => typeof value === 'string' && value !== '.' && value !== '.
 const skillName = value => typeof value === 'string' && value.length <= 64 && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(value);
 const folder = value => value === '.' || (typeof value === 'string' && value.length <= 512 && value.split('/').every(slug));
 
+const trackedRef = value => value == null || (typeof value === 'string' && value.length <= 256 && value.split('/').every(slug));
+
 export function validateRequest(input) {
   const match = typeof input.url === 'string' && input.url.match(/^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)\/?$/);
   if (!match) throw new Error('Enter a public HTTPS GitHub repository URL, not a skill-folder URL.');
@@ -23,7 +25,10 @@ export function validateRequest(input) {
   if (input.action === 'import') {
     if (!sha(input.commit) || !folder(input.path) || !skillName(input.name)) throw new Error('Invalid skill selection; use Find skills again.');
   } else if (input.action === 'update') {
-    if (!folder(input.path) || !skillName(input.name) || (input.ref != null && (typeof input.ref !== 'string' || input.ref.length > 256 || !input.ref.split('/').every(slug)))) throw new Error('Invalid saved skill source.');
+    if (!folder(input.path) || !skillName(input.name) || !trackedRef(input.ref)) throw new Error('Invalid saved skill source.');
+    if (input.pinned_commit != null && !sha(input.pinned_commit)) throw new Error('Invalid pinned commit.');
+  } else if (input.action === 'resolve') {
+    if (!trackedRef(input.ref)) throw new Error('Invalid tracked ref.');
   } else if (input.action !== 'discover') throw new Error('Unknown importer action.');
   if (input.server != null && typeof input.server !== 'boolean') throw new Error('Invalid server import mode.');
   if (input.server && input.pi_entry != null) throw new Error('Choose either a server manifest or a Pi extension.');
@@ -161,7 +166,8 @@ export async function serverImport(root, skills, fetchRelease=fetch) {
 
 export async function run(input) {
   input = validateRequest(input);
-  const commit = input.action === 'import' ? input.commit : await remoteCommit(input.url,input.ref);
+  const commit = input.action === 'import' ? input.commit : input.pinned_commit ?? await remoteCommit(input.url,input.ref);
+  if (input.action === 'resolve') return {commit};
   if (input.action === 'discover' || input.pi_entry || input.server || (input.action==='update' && input.server==null)) {
     // The skills SDK does not expose the checkout path. Resolve skills against a single pinned tree
     // so package discovery and the selected Markdown/code cannot come from different revisions.

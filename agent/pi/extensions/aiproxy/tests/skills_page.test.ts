@@ -76,6 +76,39 @@ it('discovers repository skills, selects a folder and imports the pinned revisio
  } finally {dom.window.close();}
 });
 
+it('imports selected members and reviews them as one repository group', async () => {
+ const page=readFileSync(new URL('../../../../../src/skills_page.html',import.meta.url),'utf8');
+ const commit='a'.repeat(40), url='https://github.com/obra/superpowers';
+ const names=['using-superpowers','brainstorming'];
+ const calls:{url:string,body:unknown}[]=[];
+ const source={owner:'obra',repo:'superpowers',commit};
+ const skills=Object.fromEntries(names.map((name,i)=>[name,{draft:{id:i+1,base_revision:null,source:{...source,folder:'skills/'+name},files:{}}}]));
+ const dom=new JSDOM(page,{url:'https://proxy.test/skills',runScripts:'dangerously',beforeParse(w){
+  w.fetch=(async(path:string,init?:RequestInit)=>{
+   if(init?.method==='POST') calls.push({url:path,body:JSON.parse(String(init.body))});
+   if(path.endsWith('/discover')) return Response.json({commit,skills:names.map(name=>({name,path:'skills/'+name}))});
+   return Response.json({skills:path.endsWith('/import-group') ? skills : {}});
+  }) as typeof w.fetch;
+ }});
+ try {
+  const doc=dom.window.document;
+  const settle=()=>new Promise(r=>setTimeout(r,5));
+  const click=(s:string)=>(doc.querySelector(s) as HTMLButtonElement).click();
+  await settle();
+  (doc.getElementById('folder') as HTMLInputElement).value=url;
+  click('#find-skills'); await settle();
+  click('#select-all-skills');
+  doc.getElementById('import')!.dispatchEvent(new dom.window.Event('submit',{cancelable:true}));
+  await settle();
+  expect(calls[1]).toEqual({url:'/api/skills/import-group',body:{url,commit,note:null,skills:names.map(name=>({name,path:'skills/'+name}))}});
+  expect(doc.querySelectorAll('.skill-group .skill-row')).toHaveLength(2);
+  click('[data-action=review-group]'); await settle();
+  click('[data-action=publish-group]'); await settle();
+  expect(calls[2]?.url).toBe('/api/skills/groups/obra/superpowers/actions');
+  expect(Object.keys((calls[2]?.body as {actions:object}).actions)).toEqual(names);
+ } finally {dom.window.close();}
+});
+
 it.each([true,false])('uses a supported server first (%s) or explains the instructions-only fallback', async available => {
  const page=readFileSync(new URL('../../../../../src/skills_page.html',import.meta.url),'utf8');
  const commit='a'.repeat(40), url='https://github.com/test/repo';
@@ -232,7 +265,8 @@ it('links to the pinned GitHub skill and views the published revision inside its
  }});
  try {
   const d=dom.window.document; await new Promise(r=>setTimeout(r,0));
-  const [card,local,newImport]=d.querySelectorAll('article');
+  const row=(name:string)=>[...d.querySelectorAll('article')].find(article=>article.querySelector('h2')?.textContent===name)!;
+  const [card,local,newImport]=['imported','local','newImport'].map(row);
   const link=card.querySelector<HTMLAnchorElement>('a[data-action=source]');
   expect(link?.href).toBe('https://github.com/owner/repo/tree/'+source.commit+'/skills/example');
   expect(link?.getAttribute('aria-label')).toBe('View on GitHub');
