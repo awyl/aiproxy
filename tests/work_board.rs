@@ -81,6 +81,47 @@ async fn disabled_board_does_not_open_state_or_route() {
 }
 
 #[tokio::test]
+async fn dashboard_sidebar_links_work_board_only_when_enabled() {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    for enabled in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::from_yaml(&yaml(&format!(
+            "work_board:\n  enabled: {enabled}\n  state_path: board.json\n"
+        )))
+        .unwrap();
+        let (listener, app) = server::build(config, dir.path().join("aiproxy.yaml"))
+            .await
+            .unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let daemon = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let cookie = login(&client, &base).await;
+        for path in [
+            "/usage",
+            "/models",
+            "/aliases",
+            "/setup",
+            "/skills",
+            "/mcp",
+            "/connected",
+        ] {
+            let response = client
+                .get(format!("{base}{path}"))
+                .header("cookie", &cookie)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200, "{path}");
+            let html = response.text().await.unwrap();
+            assert_eq!(html.contains(r#"href="/work-board""#), enabled, "{path}");
+        }
+        daemon.abort();
+    }
+}
+
+#[tokio::test]
 async fn board_dashboard_presence_mcp_and_restart_share_state() {
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("aiproxy.yaml");

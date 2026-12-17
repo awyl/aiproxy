@@ -638,7 +638,11 @@ fn spawn_poll_loop(
 
 /// `GET /setup` — ChatGPT (Codex) login page.
 pub async fn setup_page() -> Html<String> {
-    crate::pages::with_page_frame(include_str!("setup_page.html"), "/setup")
+    setup_page_with_board(false)
+}
+
+pub(crate) fn setup_page_with_board(work_board: bool) -> Html<String> {
+    crate::pages::with_page_frame(include_str!("setup_page.html"), "/setup", work_board)
 }
 
 #[cfg(test)]

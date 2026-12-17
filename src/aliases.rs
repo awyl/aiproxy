@@ -219,7 +219,11 @@ pub async fn save_aliases(
 }
 
 pub async fn aliases_page() -> axum::response::Html<String> {
-    crate::pages::with_page_frame(include_str!("aliases_page.html"), "/aliases")
+    aliases_page_with_board(false)
+}
+
+pub(crate) fn aliases_page_with_board(work_board: bool) -> axum::response::Html<String> {
+    crate::pages::with_page_frame(include_str!("aliases_page.html"), "/aliases", work_board)
 }
 
 #[cfg(test)]

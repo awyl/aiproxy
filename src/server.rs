@@ -395,28 +395,46 @@ async fn assemble(
     let presence_dashboard = dashboard.api(presence.dashboard());
     let board_enabled = board.is_some();
     let mut page_routes = Router::new()
-        .route("/usage", get(crate::pages::usage_page))
+        .route(
+            "/usage",
+            get(move || async move { crate::pages::usage_page_with_board(board_enabled) }),
+        )
         .route(
             "/connected",
             get(move || async move {
-                crate::pages::with_page_frame_options(
+                crate::pages::with_page_frame(
                     include_str!("connected_page.html"),
                     "/connected",
                     board_enabled,
                 )
             }),
         )
-        .route("/models", get(crate::pages::models_page))
-        .route("/aliases", get(crate::aliases::aliases_page))
-        .route("/setup", get(crate::setup::setup_page))
+        .route(
+            "/models",
+            get(move || async move { crate::pages::models_page_with_board(board_enabled) }),
+        )
+        .route(
+            "/aliases",
+            get(move || async move { crate::aliases::aliases_page_with_board(board_enabled) }),
+        )
+        .route(
+            "/setup",
+            get(move || async move { crate::setup::setup_page_with_board(board_enabled) }),
+        )
         .route(
             "/mcp",
-            get(|| async { crate::pages::with_page_frame(include_str!("mcp_page.html"), "/mcp") }),
+            get(move || async move {
+                crate::pages::with_page_frame(include_str!("mcp_page.html"), "/mcp", board_enabled)
+            }),
         )
         .route(
             "/skills",
-            get(|| async {
-                crate::pages::with_page_frame(include_str!("skills_page.html"), "/skills")
+            get(move || async move {
+                crate::pages::with_page_frame(
+                    include_str!("skills_page.html"),
+                    "/skills",
+                    board_enabled,
+                )
             }),
         );
     if board_enabled {

@@ -35,11 +35,7 @@ pub(crate) fn api(board: Arc<Board>, presence: Presence) -> Router {
 }
 
 pub(crate) async fn page() -> axum::response::Html<String> {
-    crate::pages::with_page_frame_options(
-        include_str!("../work_board_page.html"),
-        "/work-board",
-        true,
-    )
+    crate::pages::with_page_frame(include_str!("../work_board_page.html"), "/work-board", true)
 }
 
 async fn projects(State(state): State<WebState>) -> Json<serde_json::Value> {
