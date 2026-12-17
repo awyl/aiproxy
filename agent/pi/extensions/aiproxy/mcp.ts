@@ -38,7 +38,7 @@ export function mcpHeader(mcpServers?: string | string[]): string | undefined {
 }
 
 /** Default factory: MCP SDK streamable-HTTP client. */
-const defaultClientFactory: McpClientFactory = async (url, headers, rejectRedirects) => {
+export const defaultClientFactory: McpClientFactory = async (url, headers, rejectRedirects) => {
   const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
   const { StreamableHTTPClientTransport } = await import("@modelcontextprotocol/sdk/client/streamableHttp.js");
   const transport = new StreamableHTTPClientTransport(new URL(url), {
@@ -60,7 +60,7 @@ export interface McpDeps {
   trustedSkillOrigin?: string;
 }
 
-function textOf(result: McpToolResult): string {
+export function textOf(result: McpToolResult): string {
   const parts = (result.content ?? [])
     .filter((c) => c.type === "text" && typeof c.text === "string")
     .map((c) => c.text as string);

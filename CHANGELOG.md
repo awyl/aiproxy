@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-16
+
+### Added
+- Opt-in Work Board at `/work-board` in the aiproxy dashboard. Create and approve cards, reply to workers, and resume work without running a separate service.
+- Agents can list, claim, and report cards through `/mcp/work-board`. Pi's `/work` opens a saved chat per card; pickup remains manual.
+
+### Changed
+- Work Board discovers projects from connected agents and can reuse the standalone prototype's `board.json`, preserving card IDs, assignments, and threads.
+
 ## [0.9.0] - 2026-12-13
 
 ### Added

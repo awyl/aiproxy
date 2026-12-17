@@ -15,6 +15,7 @@ import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { registerProxyProvider } from "./provider.ts";
 import { registerMcpTools } from "./mcp.ts";
+import { registerWorkBoard } from "./work-board.ts";
 import { skillOrigin, validSkillName } from "./skill-hooks.ts";
 import { registerPresence } from "./presence.ts";
 import { registerUsage } from "./usage.ts";
@@ -25,6 +26,7 @@ type RawConfig = {
   mcpServers?: string | string[];
   loadSkills?: string;
   installSkills?: string;
+  workBoardApiKey?: unknown;
 };
 
 function readConfigFile(path: string): RawConfig | undefined {
@@ -53,6 +55,7 @@ export function loadConfig(cwd = process.cwd()): {
   base: string;
   apiKey: string;
   token?: string;
+  workBoardToken?: string | null;
   mcpServers?: string | string[];
   loadSkills: string[];
   installSkills: string[];
@@ -63,14 +66,27 @@ export function loadConfig(cwd = process.cwd()): {
   const project = readConfigFile(join(cwd, ".pi/aiproxy.json")) ?? {};
   const merged = { ...global, ...project };
 
-  const base = merged.baseUrl?.trim() || "http://127.0.0.1:8080/v1";
+  const defaultBase = "http://127.0.0.1:8080/v1";
+  const base = merged.baseUrl?.trim() || defaultBase;
   const apiKey = merged.apiKey?.trim() || "";
   const token = apiKey.startsWith("$")
     ? process.env[apiKey.slice(1)]?.trim()
     : apiKey || undefined;
   const globalBase = global.baseUrl?.trim();
+  const boardOriginBase = globalBase || defaultBase;
+  const configuredBoardKey = Object.hasOwn(global, "workBoardApiKey");
+  const boardKey = typeof global.workBoardApiKey === "string"
+    ? global.workBoardApiKey.trim()
+    : undefined;
+  const boardToken = configuredBoardKey
+    ? (boardKey?.startsWith("$") ? process.env[boardKey.slice(1)]?.trim() : boardKey) || null
+    : undefined;
+  const sameOrigin = (() => {
+    try { return new URL(base).origin === new URL(boardOriginBase).origin; } catch { return false; }
+  })();
+  const workBoardToken = configuredBoardKey && !sameOrigin ? null : boardToken;
   return {
-    base, apiKey, token, mcpServers: merged.mcpServers,
+    base, apiKey, token, workBoardToken, mcpServers: merged.mcpServers,
     loadSkills: skillNames(global.loadSkills), installSkills: skillNames(global.installSkills),
     trustedSkillOrigin: skillOrigin(globalBase), trustedInstallBase: globalBase,
   };
@@ -86,6 +102,7 @@ export default async function (pi: ExtensionAPI) {
 
   const targetOf = await registerProxyProvider(pi, cfg);
   await registerMcpTools(pi, cfg);
+  registerWorkBoard(pi, cfg);
   registerUsage(pi, cfg, targetOf);
   registerPresence(pi, cfg);
 }

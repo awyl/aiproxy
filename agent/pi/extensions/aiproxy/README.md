@@ -33,6 +33,7 @@ its connection settings from its **own per-machine config file**
 {
   "baseUrl": "http://127.0.0.1:8080/v1",
   "apiKey": "$AIPROXY_TOKEN",
+  "workBoardApiKey": "$AIPROXY_WORK_BOARD_TOKEN",
   "mcpServers": "searxng,ctx7,grep"
 }
 ```
@@ -41,6 +42,12 @@ its connection settings from its **own per-machine config file**
   put the proxy's real host here when it runs on another machine)
 - `apiKey` → bearer token; `$ENV` interpolation or a literal. Secret keeps
   living in env.
+- `workBoardApiKey` (optional, **global only**) → dedicated bearer key for
+  `/mcp/work-board`; `$ENV` interpolation or a literal. It is used only when
+  `baseUrl` resolves to the configured global gateway origin. A configured but
+  blank or unresolved key disables `/work` rather than falling back to the global
+  key. It is never sent to model providers, presence, logs, or child
+  processes.
 - `mcpServers` (optional) → comma-separated MCP multiplexer selection
   (`X-MCP-Servers` header value; per-server tokens in `name:token` form pass
   through). Either startup skill list adds the `skills` backend automatically.
@@ -60,6 +67,30 @@ pi's mcp.json) — e.g. set just `apiKey` per project and inherit `baseUrl`.
 `aiproxy.yaml` remains the **proxy server's own config** — the extension never
 touches it. With no `aiproxy.json` the extension falls back to localhost + no
 key.
+
+## Work Board
+
+Enable Work Board in the gateway with `work_board.enabled: true`, then open
+`/work-board` on the same gateway origin and use the existing dashboard sign-in.
+Pi uses `/mcp/work-board` and keeps its card-session links in Pi's existing
+session storage. Keep the gateway `baseUrl` and Pi session storage unchanged
+when moving from the old board so saved card chats, assignments, and IDs can be
+resumed.
+
+Rollout:
+
+1. Stop the standalone board before reusing its `board.json`.
+2. Set `work_board.state_path` to that existing file, if needed, and enable the
+   integrated module in the gateway YAML.
+3. Remove any old `work-board` MCP registration from Pi or other MCP config;
+   the integrated endpoint owns that name.
+4. Roll out the current extension on each native Pi host, retaining its gateway
+   URL and Pi session directory.
+
+The gateway keeps Work Board off by default. A separate `workBoardApiKey` is
+optional; configure it only in global Pi config and use an environment
+reference when it must not be stored in the file. Do not copy gateway YAML
+credentials into Pi config.
 
 ## Model aliases
 

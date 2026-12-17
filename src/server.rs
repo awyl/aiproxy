@@ -20,6 +20,8 @@ pub enum ServerError {
     Io(#[from] std::io::Error),
     #[error("mcp setup failed: {0}")]
     Mcp(String),
+    #[error("work board setup failed: {0}")]
+    WorkBoard(String),
     #[error("skills state setup failed: {0}")]
     Skills(std::io::Error),
     #[error("config error: {0}")]
@@ -293,10 +295,14 @@ async fn assemble(
     });
 
     let mcp_path = crate::aliases::runtime_state_path(&config_path, "aiproxy-mcp-servers.json");
-    let mcp_registry = Arc::new(
-        crate::mcp_registry::McpRegistry::open(&config.mcp, mcp_path.clone())
-            .map_err(|e| ServerError::Mcp(format!("state {}: {e}", mcp_path.display())))?,
-    );
+    let mut mcp_registry = crate::mcp_registry::McpRegistry::open(&config.mcp, mcp_path.clone())
+        .map_err(|e| ServerError::Mcp(format!("state {}: {e}", mcp_path.display())))?;
+    if config.work_board.enabled {
+        mcp_registry
+            .reserve_work_board()
+            .map_err(|e| ServerError::WorkBoard(format!("MCP name collision: {e}")))?;
+    }
+    let mcp_registry = Arc::new(mcp_registry);
     let mcp_router = crate::mcp::mcp_router(
         mcp_registry.clone(),
         token.clone(),
@@ -323,36 +329,100 @@ async fn assemble(
             .filter(|t| !t.trim().is_empty() && !subscription_values.contains(t)),
     );
     let presence = crate::presence::Presence::default();
+    let board = if config.work_board.enabled {
+        let global = token
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| {
+                ServerError::WorkBoard("work board requires a nonblank global token".to_owned())
+            })?;
+        if subscription_values.iter().any(|value| value == &global) {
+            return Err(ServerError::WorkBoard(
+                "global token must differ from every subscription token".to_owned(),
+            ));
+        }
+        let board_token = if let Some(env) = &config.work_board.token_env {
+            let value = std::env::var(env)
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .ok_or_else(|| {
+                    ServerError::WorkBoard(format!(
+                        "work board token_env '{env}' is missing or blank"
+                    ))
+                })?;
+            if value == global || subscription_values.iter().any(|item| item == &value) {
+                return Err(ServerError::WorkBoard(
+                    "work board token must differ from global and subscription tokens".to_owned(),
+                ));
+            }
+            value
+        } else {
+            global
+        };
+        let path = config.work_board.state_path.clone().map_or_else(
+            || crate::aliases::runtime_state_path(&config_path, "board.json"),
+            |path| {
+                if path.is_absolute() {
+                    path
+                } else {
+                    config_path
+                        .parent()
+                        .filter(|parent| !parent.as_os_str().is_empty())
+                        .unwrap_or(std::path::Path::new("."))
+                        .join(path)
+                }
+            },
+        );
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                ServerError::WorkBoard(format!("state directory {}: {error}", parent.display()))
+            })?;
+        }
+        let board = crate::work_board::Board::open(path.clone()).map_err(|error| {
+            ServerError::WorkBoard(format!("state {}: {error}", path.display()))
+        })?;
+        Some((Arc::new(board), board_token))
+    } else {
+        None
+    };
     let presence_check_in = crate::auth::apply_auth(
         presence.check_in(),
         crate::auth::auth_state(token.clone(), &subscription_values),
     );
     let presence_dashboard = dashboard.api(presence.dashboard());
-    let dashboard_pages = dashboard.pages(
-        Router::new()
-            .route("/usage", get(crate::pages::usage_page))
-            .route(
-                "/connected",
-                get(|| async {
-                    crate::pages::with_page_frame(include_str!("connected_page.html"), "/connected")
-                }),
-            )
-            .route("/models", get(crate::pages::models_page))
-            .route("/aliases", get(crate::aliases::aliases_page))
-            .route("/setup", get(crate::setup::setup_page))
-            .route(
-                "/mcp",
-                get(|| async {
-                    crate::pages::with_page_frame(include_str!("mcp_page.html"), "/mcp")
-                }),
-            )
-            .route(
-                "/skills",
-                get(|| async {
-                    crate::pages::with_page_frame(include_str!("skills_page.html"), "/skills")
-                }),
-            ),
-    );
+    let board_enabled = board.is_some();
+    let mut page_routes = Router::new()
+        .route("/usage", get(crate::pages::usage_page))
+        .route(
+            "/connected",
+            get(move || async move {
+                crate::pages::with_page_frame_options(
+                    include_str!("connected_page.html"),
+                    "/connected",
+                    board_enabled,
+                )
+            }),
+        )
+        .route("/models", get(crate::pages::models_page))
+        .route("/aliases", get(crate::aliases::aliases_page))
+        .route("/setup", get(crate::setup::setup_page))
+        .route(
+            "/mcp",
+            get(|| async { crate::pages::with_page_frame(include_str!("mcp_page.html"), "/mcp") }),
+        )
+        .route(
+            "/skills",
+            get(|| async {
+                crate::pages::with_page_frame(include_str!("skills_page.html"), "/skills")
+            }),
+        );
+    if board_enabled {
+        page_routes = page_routes.route("/work-board", get(crate::work_board::web::page));
+    }
+    let dashboard_pages = dashboard.pages(page_routes);
     let dashboard_api = dashboard
         .api(
             Router::new()
@@ -378,8 +448,13 @@ async fn assemble(
         draft_tokens.clone(),
         crate::skills_github::Github::new().map_err(std::io::Error::other)?,
     ));
+    let work_board_api = board.as_ref().map(|(board, _)| {
+        dashboard.api(crate::work_board::web::api(board.clone(), presence.clone()))
+    });
+    let work_board_mcp =
+        board.map(|(board, token)| crate::work_board::mcp_router(board, token, hosts.clone()));
 
-    let app = Router::new()
+    let mut app = Router::new()
         .route(
             "/",
             get(|| async { axum::response::Redirect::to("/usage") }),
@@ -398,6 +473,12 @@ async fn assemble(
         .merge(skill_admin_api)
         .merge(dashboard.routes())
         .merge(crate::skills_mcp::router(skills, draft_tokens, hosts));
+    if let Some(router) = work_board_api {
+        app = app.merge(router);
+    }
+    if let Some(router) = work_board_mcp {
+        app = app.merge(router);
+    }
     let listener = TcpListener::bind((host.as_str(), port)).await?;
     Ok((listener, app, mcp_registry))
 }

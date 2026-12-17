@@ -54,6 +54,16 @@ impl Presence {
             .route("/api/connected", get(list))
             .with_state(self.clone())
     }
+
+    pub(crate) fn project_names(&self) -> std::collections::BTreeSet<String> {
+        let mut sessions = self.0.lock().unwrap();
+        let now = Instant::now();
+        sessions.retain(|_, (seen, _)| now.duration_since(*seen) < TTL);
+        sessions
+            .values()
+            .filter_map(|(_, session)| session.project.clone())
+            .collect()
+    }
 }
 
 async fn heartbeat(State(presence): State<Presence>, Json(body): Json<Heartbeat>) -> StatusCode {

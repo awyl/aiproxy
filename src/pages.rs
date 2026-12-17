@@ -220,6 +220,14 @@ const PAGE_FRAME_SCRIPT: &str = r#"<script>
 </script>"#;
 
 pub(crate) fn with_page_frame(html: &'static str, active_path: &str) -> Html<String> {
+    with_page_frame_options(html, active_path, false)
+}
+
+pub(crate) fn with_page_frame_options(
+    html: &'static str,
+    active_path: &str,
+    work_board: bool,
+) -> Html<String> {
     let nav_links = [
         ("/usage", "Usage"),
         ("/models", "Models"),
@@ -229,9 +237,10 @@ pub(crate) fn with_page_frame(html: &'static str, active_path: &str) -> Html<Str
         ("/mcp", "MCP"),
         ("/connected", "Connected"),
     ]
-    .iter()
+    .into_iter()
+    .chain(work_board.then_some(("/work-board", "Work Board")))
     .map(|(path, label)| {
-        let current = if *path == active_path {
+        let current = if path == active_path {
             " aria-current=\"page\""
         } else {
             ""

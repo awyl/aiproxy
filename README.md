@@ -164,8 +164,36 @@ preserve the public `Host` header. No dashboard-specific configuration is needed
 Without a global token distinct from subscription tokens, the dashboard stays
 locked; inference and MCP keep their existing authentication rules.
 
-Dashboard API clients can use `Authorization: Bearer <global-token>` instead of a
-browser session.
+Dashboard API clients can use `Authorization: Bearer <global-token>` instead of
+a browser session.
+
+### Work Board
+
+Work Board is an opt-in module in the existing gateway. Add this to
+`aiproxy.yaml` and restart the gateway:
+
+```yaml
+work_board:
+  enabled: true
+  # state_path: /path/to/existing/board.json
+  # token_env: AIPROXY_WORK_BOARD_TOKEN
+```
+
+Open **`/work-board`** after dashboard sign-in. Pi connects to the unchanged
+`/mcp/work-board` endpoint and stores card-session links in its existing session
+directory. Keep the gateway URL and that Pi storage unchanged so card IDs,
+assignments, and saved chats survive the move.
+
+Native-host rollout: stop the standalone board before reusing its `board.json`,
+point `state_path` at that file, enable the gateway module, then remove any old
+`work-board` MCP registration. The integrated gateway owns that endpoint; it
+does not expose legacy worker HTTP routes or aggregate board tools.
+
+Pi can use the global proxy key by default. For a separate board credential,
+set `workBoardApiKey` in global `~/.pi/agent/aiproxy.json` only, preferably as
+an environment reference such as `"$AIPROXY_WORK_BOARD_TOKEN"`. Project Pi
+config cannot override or redirect this key. An explicitly configured but
+unusable key fails `/work` rather than falling back to the global key.
 
 ### Model aliases
 
