@@ -26,4 +26,3 @@ pub mod skills_fetch;
 mod skills_github;
 mod skills_mcp;
 pub mod usage;
-pub(crate) mod work_board;

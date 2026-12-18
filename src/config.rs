@@ -9,7 +9,7 @@ use crate::provider::ModelSurface;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::env as std_env;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -226,16 +226,6 @@ pub struct McpConfig {
     pub allowed_hosts: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
-pub struct WorkBoardConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default)]
-    pub state_path: Option<PathBuf>,
-    #[serde(default)]
-    pub token_env: Option<String>,
-}
-
 /// One local embedding model served by the in-process fastembed backend.
 #[derive(Debug, Clone, Deserialize)]
 pub struct EmbeddingModelConfig {
@@ -297,8 +287,6 @@ pub struct Config {
     pub mcp: McpConfig,
     #[serde(default)]
     pub embeddings: EmbeddingsConfig,
-    #[serde(default)]
-    pub work_board: WorkBoardConfig,
 }
 
 impl Config {

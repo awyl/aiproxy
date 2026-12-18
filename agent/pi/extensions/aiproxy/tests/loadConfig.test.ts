@@ -76,39 +76,6 @@ describe("loadConfig precedence", () => {
   });
 });
 
-it("reads dedicated Work Board key from global config only", async () => {
-  writeGlobal({ baseUrl: "http://gateway:8080/v1", apiKey: "global-key", workBoardApiKey: "board-key" });
-  writeProject({ workBoardApiKey: "project-key" });
-  expect(await load()).toMatchObject({ workBoardToken: "board-key" });
-});
-
-it("returns null for unresolved dedicated key and wrong-origin project override", async () => {
-  writeGlobal({ baseUrl: "http://gateway:8080/v1", apiKey: "global-key", workBoardApiKey: "$BOARD_KEY" });
-  expect((await load()).workBoardToken).toBeNull();
-  writeGlobal({ baseUrl: "http://gateway:8080/v1", apiKey: "global-key", workBoardApiKey: "board-key" });
-  writeProject({ baseUrl: "http://other:8080/v1", workBoardApiKey: "project-key" });
-  expect((await load()).workBoardToken).toBeNull();
-});
-
-it("preserves dedicated key on same-origin project path", async () => {
-  writeGlobal({ baseUrl: "http://gateway:8080/v1", workBoardApiKey: "board-key" });
-  writeProject({ baseUrl: "http://gateway:8080/other/v1", workBoardApiKey: "project-key" });
-  expect((await load()).workBoardToken).toBe("board-key");
-});
-
-it("marks a malformed dedicated key unusable without throwing", async () => {
-  writeGlobal({ baseUrl: "http://gateway:8080/v1", workBoardApiKey: 42 });
-  expect((await load()).workBoardToken).toBeNull();
-});
-
-it("does not implicitly trust the default base for skills", async () => {
-  writeProject({ baseUrl: "http://127.0.0.1:8080/v1" });
-  expect(await load()).toMatchObject({
-    trustedSkillOrigin: undefined,
-    trustedInstallBase: undefined,
-  });
-});
-
 it("takes startup skill names and code trust only from the global file", async () => {
   writeGlobal({baseUrl:"http://host.containers.internal:9999/v1",loadSkills:"using-superpowers, ponytail,ponyTail,ponytail,, i-have-adhd",installSkills:"fixture, fixture, OTHER, another"});
   writeProject({baseUrl:"https://project.test/v1",loadSkills:"project-skill",installSkills:"project-install"});

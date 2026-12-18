@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Removed
+- Embedded Work Board, its dashboard and MCP endpoints, and Pi's `/work` command. Remove the old `work_board` config and any Pi `workBoardApiKey` setting. Existing `board.json` files and saved Pi chats are not deleted. `/connected` is unchanged.
+
 ## [0.10.0] - 2026-12-16
 
 ### Added

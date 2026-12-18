@@ -18,11 +18,6 @@ model_refresh_secs: 0              # discovery interval; 0 = fetch once at start
                                # Reload button (POST /api/reload), which shows each result,
                                # which is how you see why an upstream has no models.
 
-work_board:
-  enabled: false                 # opt in to dashboard /work-board and /mcp/work-board
-  # state_path: /path/to/board.json  # existing board file when migrating
-  # token_env: AIPROXY_WORK_BOARD_TOKEN # optional board-only bearer key
-
 # Multi-subscription: give each upstream its own bearer token. The token both
 # authenticates the request AND locks it to that subscription's models; requests
 # for a prefix you don't own are rejected (401). Owner token example:

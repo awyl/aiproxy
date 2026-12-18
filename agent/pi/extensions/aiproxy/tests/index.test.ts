@@ -43,6 +43,7 @@ describe("index (glue)", () => {
       expect(process.env.AIPROXY_TOKEN).toBe("cfgtok");
       expect(pi.registerProvider).toHaveBeenCalledTimes(1);
       expect(pi.registerTool).not.toHaveBeenCalled(); // no mcpServers configured
+      expect(pi.registerCommand).not.toHaveBeenCalledWith("work", expect.anything());
     } finally {
       globalThis.fetch = realFetch;
       if (before === undefined) delete process.env.AIPROXY_TOKEN;
@@ -62,7 +63,7 @@ describe("index (glue)", () => {
     }) as typeof fetch;
     try {
       const { default: factory } = await import("../index.ts");
-      const pi = { registerTool: vi.fn(), registerProvider: vi.fn(), registerCommand: vi.fn(), on: vi.fn() };
+      const pi = { registerTool: vi.fn(), registerProvider: vi.fn(), on: vi.fn() };
       await factory(pi as never);
       const setWidget = vi.fn();
       const ctx = {
@@ -88,7 +89,7 @@ describe("index (glue)", () => {
     try {
       vi.resetModules();
       const { default: factory } = await import("../index.ts");
-      const pi = { registerTool: vi.fn(), registerProvider: vi.fn(), registerCommand: vi.fn(), on: vi.fn() };
+      const pi = { registerTool: vi.fn(), registerProvider: vi.fn(), on: vi.fn() };
       delete process.env.AIPROXY_TOKEN;
       await factory(pi as never);
       expect(process.env.AIPROXY_TOKEN).toBeUndefined();

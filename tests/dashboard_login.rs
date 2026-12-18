@@ -43,6 +43,37 @@ async fn send(
 }
 
 #[tokio::test]
+async fn legacy_board_config_does_not_enable_routes_or_open_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("board.json");
+    std::fs::write(&state, "unreadable legacy snapshot").unwrap();
+    let app = app(
+        &dir,
+        "token: fixture-global-secret\nwork_board: {enabled: true, state_path: board.json}",
+    )
+    .await;
+    let auth = [("authorization", "Bearer fixture-global-secret")];
+    for (method, path) in [
+        ("GET", "/work-board"),
+        ("GET", "/api/work-board/cards"),
+        ("POST", "/mcp/work-board"),
+    ] {
+        assert_eq!(
+            send(&app, method, path, &auth, "").await.status(),
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(state).unwrap(),
+        "unreadable legacy snapshot"
+    );
+
+    let connected = send(&app, "GET", "/api/connected", &auth, "").await;
+    assert_eq!(connected.status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn one_login_protects_all_pages_and_management_and_sign_out_revokes_it() {
     let dir = tempfile::tempdir().unwrap();
     let app = app(&dir, "token: fixture-global-secret").await;

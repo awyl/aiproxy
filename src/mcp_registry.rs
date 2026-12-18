@@ -177,7 +177,6 @@ pub(crate) struct McpRegistry {
     yaml: BTreeMap<String, Arc<Entry>>,
     managed: RwLock<Managed>,
     shutting_down: Mutex<bool>,
-    work_board_reserved: bool,
 }
 
 impl McpRegistry {
@@ -217,26 +216,7 @@ impl McpRegistry {
                 .collect(),
             managed: RwLock::default(),
             shutting_down: Mutex::default(),
-            work_board_reserved: false,
         }
-    }
-
-    pub fn reserve_work_board(&mut self) -> io::Result<()> {
-        if self.yaml.contains_key("work-board")
-            || self
-                .managed
-                .read()
-                .unwrap()
-                .saved
-                .contains_key("work-board")
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "MCP backend name 'work-board' is reserved by the integrated Work Board",
-            ));
-        }
-        self.work_board_reserved = true;
-        Ok(())
     }
 
     pub fn allow_stdio(&self) -> bool {
@@ -244,9 +224,7 @@ impl McpRegistry {
     }
 
     fn blocked(&self, config: &ManagedConfig) -> Option<&'static str> {
-        if self.work_board_reserved && config.name == "work-board" {
-            Some("MCP backend name 'work-board' is reserved by the integrated Work Board.")
-        } else if self.yaml.contains_key(&config.name) {
+        if self.yaml.contains_key(&config.name) {
             Some("A YAML server now uses this name.")
         } else if config.command.is_some() && !self.allow_stdio {
             Some("Dashboard stdio is disabled in YAML.")

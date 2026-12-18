@@ -98,10 +98,6 @@ pub async fn reload_models(State(state): State<AppState>) -> Json<serde_json::Va
 // ── Usage page handler ──────────────────────────────────────────────
 
 pub async fn usage_page() -> Html<String> {
-    usage_page_with_board(false)
-}
-
-pub(crate) fn usage_page_with_board(work_board: bool) -> Html<String> {
     with_page_frame(
         r#"<!DOCTYPE html>
 <html lang="en">
@@ -170,7 +166,6 @@ load();
 </body>
 </html>"#,
         "/usage",
-        work_board,
     )
 }
 
@@ -182,11 +177,7 @@ load();
 /// unauthenticated Codex upstream, an upstream down at boot) keeps an empty
 /// catalog until the button is pressed.
 pub async fn models_page() -> Html<String> {
-    models_page_with_board(false)
-}
-
-pub(crate) fn models_page_with_board(work_board: bool) -> Html<String> {
-    with_page_frame(include_str!("models_page.html"), "/models", work_board)
+    with_page_frame(include_str!("models_page.html"), "/models")
 }
 
 const PAGE_FRAME_STYLE: &str = r#"<style>
@@ -228,11 +219,7 @@ const PAGE_FRAME_SCRIPT: &str = r#"<script>
   window.addEventListener('resize', () => setNavOpen(!isMobileNav()));
 </script>"#;
 
-pub(crate) fn with_page_frame(
-    html: &'static str,
-    active_path: &str,
-    work_board: bool,
-) -> Html<String> {
+pub(crate) fn with_page_frame(html: &'static str, active_path: &str) -> Html<String> {
     let nav_links = [
         ("/usage", "Usage"),
         ("/models", "Models"),
@@ -242,10 +229,9 @@ pub(crate) fn with_page_frame(
         ("/mcp", "MCP"),
         ("/connected", "Connected"),
     ]
-    .into_iter()
-    .chain(work_board.then_some(("/work-board", "Work Board")))
+    .iter()
     .map(|(path, label)| {
-        let current = if path == active_path {
+        let current = if *path == active_path {
             " aria-current=\"page\""
         } else {
             ""
