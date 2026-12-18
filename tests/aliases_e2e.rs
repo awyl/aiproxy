@@ -297,6 +297,13 @@ async fn alias_http_multi_target_failover_and_saved_429() {
         .send()
         .await
         .unwrap();
+    assert_eq!(
+        response
+            .headers()
+            .get(aiproxy::api::TARGET_HEADER)
+            .and_then(|v| v.to_str().ok()),
+        Some("openai=two/m")
+    );
     let status = response.status();
     let body = response.text().await.unwrap();
     println!("failover POST {status}: {body}");

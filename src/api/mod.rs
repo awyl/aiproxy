@@ -348,6 +348,24 @@ pub(crate) mod testutil {
             codex_flows: Default::default(),
         }
     }
+
+    pub(crate) async fn send_with_target(
+        app: axum::Router,
+        req: axum::http::Request<axum::body::Body>,
+    ) -> (axum::http::StatusCode, Option<String>, String) {
+        use tower::ServiceExt;
+        let resp = app.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let target = resp
+            .headers()
+            .get(super::TARGET_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, target, String::from_utf8_lossy(&bytes).to_string())
+    }
 }
 
 /// Which agent-facing error schema to speak when translating failures.
@@ -424,6 +442,16 @@ pub fn anthropic_error(status: StatusCode, message: impl Into<String>, kind: &st
 pub fn saved_error_response(saved: crate::alias_failover::SavedError) -> Response {
     let status = StatusCode::from_u16(saved.status).unwrap_or(StatusCode::BAD_GATEWAY);
     (status, axum::Json(saved.body)).into_response()
+}
+
+pub const TARGET_HEADER: &str = "x-aiproxy-target";
+
+/// Report which provider/model target actually served a response.
+pub fn with_target_header(mut response: Response, target: &str) -> Response {
+    if let Ok(value) = axum::http::HeaderValue::from_str(target) {
+        response.headers_mut().insert(TARGET_HEADER, value);
+    }
+    response
 }
 
 /// Turn a provider call result into an HTTP response: stream on success,

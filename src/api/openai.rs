@@ -3,7 +3,9 @@
 //! verify the wire surface, then relay the provider's SSE stream.
 
 use crate::api::body::replace_model_field;
-use crate::api::{AppState, Surface, check_surface, openai_error, relay_or_error};
+use crate::api::{
+    AppState, Surface, check_surface, openai_error, relay_or_error, with_target_header,
+};
 use crate::auth::apply_auth;
 use crate::provider::{
     Model, ModelSurface, Provider, ProviderError, ProviderStream, RequestContext,
@@ -130,7 +132,7 @@ async fn route_one(
         axum::http::HeaderMap,
     )
         -> Pin<Box<dyn Future<Output = Result<ProviderStream, ProviderError>> + Send>>,
-) -> Result<ProviderStream, Box<axum::response::Response>> {
+) -> Result<(ProviderStream, String), Box<axum::response::Response>> {
     let Ok(req) = serde_json::from_slice::<Value>(&raw) else {
         return Err(Box::new(openai_error(
             StatusCode::BAD_REQUEST,
@@ -171,9 +173,11 @@ async fn route_one(
         // Byte-faithful relay: patch only the model id in the raw body so the
         // upstream sees the client's exact serialization (key order, spacing,
         // number formatting) — some upstreams key request caching on it.
+        let target = format!("{pid}/{mid}");
         let stripped = replace_model_field(&raw, &mid).unwrap_or_else(|| raw.to_vec());
         return call(provider, Bytes::from(stripped), mid, client_headers)
             .await
+            .map(|stream| (stream, target))
             .map_err(|e| Box::new(provider_error_response(e, surface)));
     }
 
@@ -236,10 +240,11 @@ async fn route_one(
         {
             continue;
         }
+        let target = format!("{pid}/{mid}");
         let stripped = replace_model_field(&raw, &mid).unwrap_or_else(|| raw.to_vec());
         let result = call(provider, Bytes::from(stripped), mid, client_headers.clone()).await;
         match result {
-            Ok(stream) => return Ok(stream),
+            Ok(stream) => return Ok((stream, target)),
             Err(ProviderError::Http {
                 status: 429,
                 body,
@@ -332,7 +337,9 @@ async fn chat_completions(
     )
     .await
     {
-        Ok(stream) => relay_or_error(Ok(stream), Surface::Openai),
+        Ok((stream, target)) => {
+            with_target_header(relay_or_error(Ok(stream), Surface::Openai), &target)
+        }
         Err(resp) => *resp,
     }
 }
@@ -368,7 +375,9 @@ async fn responses(
     )
     .await
     {
-        Ok(stream) => relay_or_error(Ok(stream), Surface::Openai),
+        Ok((stream, target)) => {
+            with_target_header(relay_or_error(Ok(stream), Surface::Openai), &target)
+        }
         Err(resp) => *resp,
     }
 }
@@ -417,7 +426,7 @@ async fn embeddings(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::AppState;
+    use crate::api::{AppState, testutil::send_with_target};
     use crate::provider::Provider;
     use crate::provider::testutil::ScriptedProvider;
     use axum::body::Body;
@@ -562,8 +571,10 @@ mod tests {
         let app = openai_router(Some("tok".into())).with_state(test_state().await);
         let req: Value =
             json!({"model": "openai/gpt-4o", "messages": [{"role": "user", "content": "hi"}]});
-        let (status, body) = send(app, post("/v1/chat/completions", &req.to_string())).await;
+        let (status, target, body) =
+            send_with_target(app, post("/v1/chat/completions", &req.to_string())).await;
         assert_eq!(status, StatusCode::OK);
+        assert_eq!(target.as_deref(), Some("openai/gpt-4o"));
         assert!(body.contains("data: {\"ok\":true}\n\n"));
     }
 
@@ -692,8 +703,10 @@ mod tests {
     async fn responses_streams_relayed_bytes() {
         let app = openai_router(Some("tok".into())).with_state(test_state().await);
         let req: Value = json!({"model": "opencode-go/grok-4.6", "input": "hi"});
-        let (status, body) = send(app, post("/v1/responses", &req.to_string())).await;
+        let (status, target, body) =
+            send_with_target(app, post("/v1/responses", &req.to_string())).await;
         assert_eq!(status, StatusCode::OK);
+        assert_eq!(target.as_deref(), Some("opencode-go/grok-4.6"));
         assert!(body.contains("data: {\"ok\":true}\n\n"));
     }
 
@@ -751,8 +764,10 @@ mod tests {
         .await;
         let app = openai_router(Some("tok".into())).with_state(state);
         let req = json!({"model": "default/fast", "messages": []});
-        let (status, body) = send(app, post("/v1/chat/completions", &req.to_string())).await;
+        let (status, target, body) =
+            send_with_target(app, post("/v1/chat/completions", &req.to_string())).await;
         assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(target.as_deref(), Some("s/m"));
         assert!(body.contains("data: {\"ok\":true}\n\n"), "{body}");
         assert_eq!(primary.calls(), 1);
         assert_eq!(secondary.calls(), 1);

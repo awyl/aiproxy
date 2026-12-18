@@ -213,6 +213,10 @@ tried; if all targets are cooling, the gateway returns the original 429 status a
 body saved for the earliest reset (alias order breaks ties) without calling any
 upstream.
 
+Successful model responses include `X-Aiproxy-Target: provider/model`, identifying
+the target that actually served the request after failover. Harnesses can use it
+to match the active model's metadata and provider usage.
+
 **Pi refreshes the catalog automatically every 60 seconds.** Changed aliases and
 model capabilities apply while idle; changes found during an agent run wait until
 it settles. The selected alias is preserved, including its updated wire driver.

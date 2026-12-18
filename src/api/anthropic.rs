@@ -1,7 +1,9 @@
 //! Anthropic API routes (/v1/models, /v1/messages) with surface gating.
 
 use crate::api::body::replace_model_field;
-use crate::api::{AppState, Surface, anthropic_error, check_surface, relay_or_error};
+use crate::api::{
+    AppState, Surface, anthropic_error, check_surface, relay_or_error, with_target_header,
+};
 use crate::auth::apply_auth;
 use crate::provider::{ModelSurface, ProviderError, RequestContext};
 use axum::Router;
@@ -79,6 +81,7 @@ pub async fn messages(
             return resp;
         }
         // Byte-faithful relay (see api::body): patch only the model id.
+        let target = format!("{pid}/{mid}");
         let stripped = replace_model_field(&raw, &mid).unwrap_or_else(|| raw.to_vec());
         let ctx = RequestContext {
             model: mid,
@@ -86,7 +89,9 @@ pub async fn messages(
             usage_tracker: Some(state.usage.clone()),
         };
         return match provider.messages(Bytes::from(stripped), &ctx).await {
-            Ok(stream) => relay_or_error(Ok(stream), Surface::Anthropic),
+            Ok(stream) => {
+                with_target_header(relay_or_error(Ok(stream), Surface::Anthropic), &target)
+            }
             Err(ProviderError::Transport(msg)) if msg.contains("surface") => {
                 anthropic_error(StatusCode::BAD_REQUEST, msg, "invalid_request_error")
             }
@@ -159,6 +164,7 @@ pub async fn messages(
             continue;
         }
         // Byte-faithful relay (see api::body): patch only the model id.
+        let target = format!("{pid}/{mid}");
         let stripped = replace_model_field(&raw, &mid).unwrap_or_else(|| raw.to_vec());
         let ctx = RequestContext {
             model: mid,
@@ -166,7 +172,9 @@ pub async fn messages(
             usage_tracker: Some(state.usage.clone()),
         };
         match provider.messages(Bytes::from(stripped), &ctx).await {
-            Ok(stream) => return relay_or_error(Ok(stream), Surface::Anthropic),
+            Ok(stream) => {
+                return with_target_header(relay_or_error(Ok(stream), Surface::Anthropic), &target);
+            }
             Err(ProviderError::Http {
                 status: 429,
                 body,
@@ -208,7 +216,7 @@ fn unknown_model_error(state: &AppState, model: &str) -> axum::response::Respons
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::AppState;
+    use crate::api::{AppState, testutil::send_with_target};
     use crate::provider::Provider;
     use crate::provider::testutil::ScriptedProvider;
     use axum::body::Body;
@@ -286,8 +294,10 @@ mod tests {
     async fn messages_streams_relayed_bytes() {
         let app = anthropic_router(Some("tok".into())).with_state(test_state().await);
         let req: Value = json!({"model": "anthropic/claude-sonnet-4", "messages": [{"role": "user", "content": "hi"}]});
-        let (status, body) = send(app, post("/v1/messages", &req.to_string())).await;
+        let (status, target, body) =
+            send_with_target(app, post("/v1/messages", &req.to_string())).await;
         assert_eq!(status, StatusCode::OK);
+        assert_eq!(target.as_deref(), Some("anthropic/claude-sonnet-4"));
         assert!(body.contains("data: {\"ok\":true}\n\n"));
     }
 
@@ -368,23 +378,28 @@ mod tests {
             .with_state(state);
 
         let req = json!({"model": "default/chat", "messages": []});
-        let (status, body) =
-            send(app.clone(), post("/v1/chat/completions", &req.to_string())).await;
+        let (status, target, body) =
+            send_with_target(app.clone(), post("/v1/chat/completions", &req.to_string())).await;
         assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(target.as_deref(), Some("chat-b/m"));
         assert!(body.contains("data: {\"ok\":true}\n\n"), "{body}");
         assert_eq!(chat_a.calls(), 1);
         assert_eq!(chat_b.calls(), 1);
 
         let req = json!({"model": "default/resp", "input": "hi"});
-        let (status, body) = send(app.clone(), post("/v1/responses", &req.to_string())).await;
+        let (status, target, body) =
+            send_with_target(app.clone(), post("/v1/responses", &req.to_string())).await;
         assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(target.as_deref(), Some("resp-b/m"));
         assert!(body.contains("data: {\"ok\":true}\n\n"), "{body}");
         assert_eq!(resp_a.calls(), 1);
         assert_eq!(resp_b.calls(), 1);
 
         let req = json!({"model": "default/msg", "messages": []});
-        let (status, body) = send(app, post("/v1/messages", &req.to_string())).await;
+        let (status, target, body) =
+            send_with_target(app, post("/v1/messages", &req.to_string())).await;
         assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(target.as_deref(), Some("msg-b/m"));
         assert!(body.contains("data: {\"ok\":true}\n\n"), "{body}");
         assert_eq!(msg_a.calls(), 1);
         assert_eq!(msg_b.calls(), 1);
