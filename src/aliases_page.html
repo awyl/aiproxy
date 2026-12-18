@@ -21,7 +21,11 @@ td input { width: 10rem; }
 td select { width: 100%; min-width: 15rem; }
 .target-list { display: grid; gap: .35rem; }
 .target-item { display: flex; gap: .35rem; align-items: center; }
-.target-item button { padding: .35rem .5rem; }
+.icon-button { display: inline-flex; align-items: center; justify-content: center; width: 2rem; height: 2rem; padding: 0; background: white; border-color: transparent; }
+.icon-button:hover { border-color: #cbd5e1; background: #f1f5f9; }
+.icon-button:focus-visible { outline: 2px solid #64748b; outline-offset: 3px; }
+.icon-button.danger { color: #b91c1c; }
+.icon-button svg { width: 1.1rem; height: 1.1rem; pointer-events: none; }
 #status { white-space: pre-wrap; }
 #status.error { color: #b91c1c; }
 #path { overflow-wrap: anywhere; color: #64748b; }
@@ -70,6 +74,35 @@ td select { width: 100%; min-width: 15rem; }
     if (!response.ok) throw new Error(body.error?.message || 'HTTP ' + response.status);
     return body;
   }
+  // Fixed SVG paths keep row actions consistent without an icon dependency.
+  const icons = {
+    up: 'M12 19V5 M5 12l7-7 7 7',
+    down: 'M12 5v14 M19 12l-7 7-7-7',
+    plus: 'M12 5v14 M5 12h14',
+    remove: 'M3 6h18 M9 6V3h6v3 M5 6l1 15h12l1-15 M10 10v7 M14 10v7',
+    reject: 'm6 6 12 12 M6 18 18 6'
+  };
+  function iconButton(label, icon, danger, handler) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'icon-button' + (danger ? ' danger' : '');
+    button.title = label;
+    button.setAttribute('aria-label', label);
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '1.7');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    path.setAttribute('d', icons[icon]);
+    svg.append(path);
+    button.append(svg);
+    button.addEventListener('click', handler);
+    return button;
+  }
   function targetItem(list, value) {
     const item = document.createElement('div');
     item.className = 'target-item';
@@ -90,23 +123,14 @@ td select { width: 100%; min-width: 15rem; }
       select.append(option);
     }
     select.value = value || '';
-    const up = document.createElement('button');
-    up.type = 'button';
-    up.textContent = 'Move up';
-    up.addEventListener('click', () => {
+    const up = iconButton('Move up', 'up', false, () => {
       if (item.previousElementSibling) list.insertBefore(item, item.previousElementSibling);
     });
-    const down = document.createElement('button');
-    down.type = 'button';
-    down.textContent = 'Move down';
-    down.addEventListener('click', () => {
+    const down = iconButton('Move down', 'down', false, () => {
       if (item.nextElementSibling) list.insertBefore(item.nextElementSibling, item);
     });
-    const remove = document.createElement('button');
-    remove.type = 'button';
+    const remove = iconButton('Remove target', 'reject', true, () => item.remove());
     remove.dataset.removeTarget = '';
-    remove.textContent = 'Remove';
-    remove.addEventListener('click', () => item.remove());
     item.append(select, up, down, remove);
     return item;
   }
@@ -124,17 +148,11 @@ td select { width: 100%; min-width: 15rem; }
     list.dataset.targetList = '';
     list.className = 'target-list';
     for (const value of alias.targets || [alias.target]) list.append(targetItem(list, value));
-    const addTarget = document.createElement('button');
-    addTarget.type = 'button';
-    addTarget.textContent = 'Add target';
-    addTarget.addEventListener('click', () => list.append(targetItem(list, '')));
+    const addTarget = iconButton('Add target', 'plus', false, () => list.append(targetItem(list, '')));
     targetCell.append(list, addTarget);
     const actionCell = document.createElement('td');
-    const remove = document.createElement('button');
-    remove.type = 'button';
+    const remove = iconButton('Delete alias', 'remove', true, () => tr.remove());
     remove.dataset.delete = '';
-    remove.textContent = 'Delete';
-    remove.addEventListener('click', () => tr.remove());
     actionCell.append(remove);
     tr.append(nameCell, targetCell, actionCell);
     rows.append(tr);

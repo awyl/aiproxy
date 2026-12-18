@@ -43,6 +43,38 @@ describe("alias editor", () => {
     p.dom.window.close();
   });
 
+  it("renders accessible icon controls that still reorder and remove targets", async () => {
+    const p = await page([{ id:"default/fast", targets:["openai/m", "openai/new"], target:"openai/m", surface:"chat", available:true }]);
+    const labels = ["Add target", "Move up", "Move down", "Remove target", "Delete alias"];
+    for (const label of labels) {
+      const button = p.doc.querySelector(`button[aria-label="${label}"]`) as HTMLButtonElement | null;
+      expect(button, label).not.toBeNull();
+      expect(button!.type).toBe("button");
+      expect(button!.title).toBe(label);
+      expect(button!.querySelector("svg path")).not.toBeNull();
+    }
+    expect(p.doc.querySelector('button[data-delete] svg')).not.toBeNull();
+    expect(p.doc.querySelector('button[data-remove-target] svg')).not.toBeNull();
+
+    const selects = () => [...p.doc.querySelectorAll("select")].map(s => (s as HTMLSelectElement).value);
+    expect(selects()).toEqual(["openai/m", "openai/new"]);
+    const moveDown = p.doc.querySelector('[aria-label="Move down"]') as HTMLButtonElement;
+    moveDown.click();
+    expect(selects()).toEqual(["openai/new", "openai/m"]);
+    const moveUp = p.doc.querySelectorAll('[aria-label="Move up"]')[1] as HTMLButtonElement;
+    moveUp.click();
+    expect(selects()).toEqual(["openai/m", "openai/new"]);
+
+    await p.click("add");
+    const rows = p.doc.querySelectorAll("tr[data-alias]");
+    expect(rows[1].querySelectorAll("[data-target-list] select").length).toBe(1);
+    (rows[1].querySelector('[aria-label="Add target"]') as HTMLButtonElement).click();
+    expect(rows[1].querySelectorAll("[data-target-list] select").length).toBe(2);
+    rows[1].querySelectorAll('button[data-remove-target]').forEach(button => (button as HTMLButtonElement).click());
+    expect(rows[1].querySelectorAll("[data-target-list] select").length).toBe(0);
+    p.dom.window.close();
+  });
+
   it("creates, edits and deletes mappings using a full-map save", async () => {
     const p = await page();
     expect(p.doc.querySelectorAll("tr[data-alias]").length).toBe(1);
