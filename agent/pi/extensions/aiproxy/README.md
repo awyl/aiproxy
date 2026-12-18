@@ -96,6 +96,48 @@ The MCP SDK and Jiti are runtime dependencies, installed automatically by
 `pi install` for this package. For a loose-copy install, copy the package files
 and run `npm ci --omit=dev` next to the extension.
 
+### Per-agent MCP upstream tokens
+
+Shared MCP servers stay on the normal shared connection. For a per-agent upstream
+such as standalone Workboard, configure the gateway with one static entry:
+
+```yaml
+- name: workboard
+  url: http://127.0.0.1:3000/mcp
+  connection_mode: per-agent
+```
+
+On each Pi machine, keep the same global `~/.pi/agent/aiproxy.json` and supply
+that agent's device secret only in its own process environment:
+
+```json
+{
+  "baseUrl": "http://127.0.0.1:9999/v1",
+  "apiKey": "$AIPROXY_TOKEN",
+  "mcpServers": "ctx7,workboard",
+  "mcpUpstreamTokenEnv": { "workboard": "WORKBOARD_TOKEN" }
+}
+```
+
+- `mcpUpstreamTokenEnv` (optional, **global only**) maps canonical lowercase
+  server aliases (`[a-z0-9][a-z0-9-]*`) to environment variable names, never
+  secret values. Pi reads those variables once at startup, deletes them from the
+  process environment before provider or child tools inherit it, and sends
+  `X-MCP-Upstream-Token-<alias>: <raw token>` only on the MCP connection to the
+  exact `/mcp` endpoint derived from the explicit global `baseUrl`.
+- Forwarding requires HTTPS or loopback HTTP, the alias selected in both the
+  global and effective `mcpServers`, and no project override of the endpoint or
+  token map. Project settings may narrow selection but cannot enable or
+  retarget forwarding; redirects are refused. Shared, `skills` and legacy
+  `work-board` requests never receive these headers.
+- Keep `apiKey` for aiproxy gateway authentication. A project `apiKey` that
+  references a mapped private environment variable is ignored, never used as
+  gateway auth. A missing or empty secret leaves only that per-agent upstream
+  unavailable; shared tools keep working.
+- Rotate an agent by revoking its device in Workboard and updating that Pi
+  instance's `WORKBOARD_TOKEN`; no gateway edit or restart is needed. Distinct
+  agents need separate accounts and separate device secrets.
+
 **Shared Pi hooks:** Use `skills__load_skill({name})` for on-demand activation
 or `loadSkills` for session startup. Only code approved in **aiproxy → Skills**
 from the explicit global `baseUrl` (HTTPS or HTTP) runs. This grants that proxy

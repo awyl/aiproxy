@@ -160,6 +160,17 @@ impl UpstreamConfig {
     }
 }
 
+/// How a configured MCP server is shared. Shared entries keep the ordinary
+/// pooled connection; `per-agent` entries require a client-supplied upstream
+/// credential scoped to that alias.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConnectionMode {
+    #[default]
+    Shared,
+    PerAgent,
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct McpServerConfig {
     pub name: String,
@@ -182,9 +193,16 @@ pub struct McpServerConfig {
     /// falls back to the global token.
     #[serde(default)]
     pub token_env: Option<String>,
+    /// Defaults to `shared`. `per-agent` uses a client-supplied upstream token.
+    #[serde(default)]
+    pub connection_mode: ConnectionMode,
 }
 
 impl McpServerConfig {
+    pub fn is_per_agent(&self) -> bool {
+        self.connection_mode == ConnectionMode::PerAgent
+    }
+
     pub fn api_key(&self) -> Option<String> {
         self.api_key_env
             .as_ref()
@@ -315,6 +333,51 @@ pub fn parse_bind(raw: &str) -> Result<(String, u16), ConfigError> {
     Ok((host.to_string(), port))
 }
 
+fn is_valid_per_agent_alias(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    matches!(bytes.next(), Some(b'a'..=b'z' | b'0'..=b'9'))
+        && bytes.all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+}
+
+fn validate_per_agent_url(alias: &str, raw: &str) -> Result<(), ConfigError> {
+    let invalid = |msg: String| Err(ConfigError::Invalid(msg));
+    let url = match reqwest::Url::parse(raw) {
+        Ok(url) => url,
+        Err(_) => {
+            return invalid(format!(
+                "mcp server '{alias}': per-agent url is not a valid URL"
+            ));
+        }
+    };
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return invalid(format!(
+            "mcp server '{alias}': per-agent url must be an HTTP(S) URL without credentials or fragment"
+        ));
+    }
+    if url.scheme() == "http" {
+        let host = url
+            .host_str()
+            .unwrap_or("")
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        let loopback = host.eq_ignore_ascii_case("localhost")
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        if !loopback {
+            return invalid(format!(
+                "mcp server '{alias}': per-agent url must use HTTPS unless the host is loopback"
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("failed to read config file: {0}")]
@@ -439,6 +502,39 @@ impl Config {
                     "mcp server '{}': command or url is required",
                     s.name
                 ));
+            }
+            if s.is_per_agent() {
+                if !is_valid_per_agent_alias(&s.name) {
+                    return bad(format!(
+                        "mcp server '{}': per-agent alias must match [a-z0-9][a-z0-9-]*",
+                        s.name
+                    ));
+                }
+                if self
+                    .mcp
+                    .servers
+                    .iter()
+                    .any(|other| other.name != s.name && other.name.eq_ignore_ascii_case(&s.name))
+                {
+                    return bad(format!(
+                        "mcp server '{}': per-agent alias collides case-insensitively with another server",
+                        s.name
+                    ));
+                }
+                if s.command.is_some() || !s.args.is_empty() || !s.env.is_empty() || s.url.is_none()
+                {
+                    return bad(format!(
+                        "mcp server '{}': per-agent requires a pinned static HTTP url without command, args or env",
+                        s.name
+                    ));
+                }
+                if s.api_key_env.is_some() {
+                    return bad(format!(
+                        "mcp server '{}': per-agent does not support api_key_env",
+                        s.name
+                    ));
+                }
+                validate_per_agent_url(&s.name, s.url.as_deref().unwrap_or(""))?;
             }
         }
         Ok(())
@@ -1152,6 +1248,121 @@ mcp:
             cfg.mcp.servers[0].effective_token(&global),
             None,
             "no per-server token + no global = no auth"
+        );
+    }
+
+    fn mcp_yaml(servers: &str) -> String {
+        format!("upstreams:\n  - {{ name: a, kind: openai }}\nmcp:\n  servers:\n{servers}")
+    }
+
+    #[test]
+    fn per_agent_auth_config_accepts_static_http_opt_in() {
+        for servers in [
+            "    - name: workboard\n      url: http://127.0.0.1:3000/mcp\n      connection_mode: per-agent\n",
+            "    - name: workboard\n      url: http://localhost:3000/mcp\n      connection_mode: per-agent\n",
+            "    - name: workboard\n      url: http://[::1]:3000/mcp\n      connection_mode: per-agent\n",
+            "    - name: workboard\n      url: https://workboard.example.com/mcp\n      connection_mode: per-agent\n",
+        ] {
+            assert!(
+                Config::from_yaml(&mcp_yaml(servers)).is_ok(),
+                "should accept: {servers}"
+            );
+        }
+        let cfg = Config::from_yaml(&mcp_yaml(
+            "    - name: workboard\n      url: http://127.0.0.1:3000/mcp\n      connection_mode: per-agent\n",
+        ))
+        .unwrap();
+        assert_eq!(cfg.mcp.servers[0].connection_mode, ConnectionMode::PerAgent);
+        assert!(cfg.mcp.servers[0].is_per_agent());
+        let cfg = Config::from_yaml(&mcp_yaml(
+            "    - name: fs\n      command: npx\n      args: [\"-y\", \"mcp-fs\"]\n",
+        ))
+        .unwrap();
+        assert_eq!(cfg.mcp.servers[0].connection_mode, ConnectionMode::Shared);
+        assert!(!cfg.mcp.servers[0].is_per_agent());
+    }
+
+    #[test]
+    fn per_agent_auth_config_rejects_invalid_opt_in_combinations() {
+        let cases = [
+            (
+                "static upstream api_key_env",
+                "    - name: workboard\n      url: http://127.0.0.1:3000/mcp\n      connection_mode: per-agent\n      api_key_env: STATIC_WORKBOARD_KEY\n",
+            ),
+            (
+                "stdio command",
+                "    - name: workboard\n      command: npx\n      connection_mode: per-agent\n",
+            ),
+            (
+                "command plus url",
+                "    - name: workboard\n      url: http://127.0.0.1:3000/mcp\n      command: npx\n      connection_mode: per-agent\n",
+            ),
+            (
+                "stdio args",
+                "    - name: workboard\n      url: http://127.0.0.1:3000/mcp\n      args: [\"-y\"]\n      connection_mode: per-agent\n",
+            ),
+            (
+                "stdio env",
+                "    - name: workboard\n      url: http://127.0.0.1:3000/mcp\n      env: { SECRET: x }\n      connection_mode: per-agent\n",
+            ),
+            (
+                "plain http non-loopback",
+                "    - name: workboard\n      url: http://workboard.example.com/mcp\n      connection_mode: per-agent\n",
+            ),
+            (
+                "unsupported scheme",
+                "    - name: workboard\n      url: file:///tmp/mcp\n      connection_mode: per-agent\n",
+            ),
+            (
+                "embedded url credentials",
+                "    - name: workboard\n      url: https://user:pass@workboard.example.com/mcp\n      connection_mode: per-agent\n",
+            ),
+            (
+                "url fragment",
+                "    - name: workboard\n      url: https://workboard.example.com/mcp#frag\n      connection_mode: per-agent\n",
+            ),
+        ];
+        for (label, servers) in cases {
+            assert!(
+                Config::from_yaml(&mcp_yaml(servers)).is_err(),
+                "should reject {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn per_agent_auth_config_rejects_invalid_aliases_and_collisions() {
+        for alias in [
+            "Workboard",
+            "work_board",
+            "-workboard",
+            "work.board",
+            "work board",
+            "work/board",
+        ] {
+            let servers = format!(
+                "    - name: {alias}\n      url: http://127.0.0.1:3000/mcp\n      connection_mode: per-agent\n"
+            );
+            assert!(
+                Config::from_yaml(&mcp_yaml(&servers)).is_err(),
+                "should reject alias {alias}"
+            );
+        }
+        let collision = "    - name: workboard\n      url: http://127.0.0.1:3000/mcp\n      connection_mode: per-agent\n    - name: WorkBoard\n      url: https://example.com/mcp\n";
+        assert!(
+            Config::from_yaml(&mcp_yaml(collision)).is_err(),
+            "case-insensitive alias collision must be rejected"
+        );
+        let sentinel = "synthetic-sentinel-7c1d";
+        let leaked = format!(
+            "    - name: workboard\n      url: https://user:{sentinel}@workboard.example.com/mcp\n      connection_mode: per-agent\n"
+        );
+        let err = Config::from_yaml(&mcp_yaml(&leaked))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !err.contains(sentinel) && err.contains("workboard"),
+            "config error must name alias and redact raw url: {err}"
         );
     }
 }

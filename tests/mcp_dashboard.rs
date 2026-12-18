@@ -1,6 +1,9 @@
 use aiproxy::{config::Config, server};
 use serde_json::{Value, json};
 
+mod common;
+use common::FakeBackend;
+
 #[tokio::test]
 async fn managed_stdio_is_shared_and_stop_fences_in_flight_calls() {
     let dir = tempfile::tempdir().unwrap();
@@ -320,4 +323,176 @@ async fn gateway_reaps_stdio_on_sigterm_and_sigint_without_disabling_it() {
         assert!(response.contains("error"), "{response}");
         std::fs::remove_file(&barrier).unwrap();
     }
+}
+
+#[tokio::test]
+async fn per_agent_entry_denies_direct_route_and_admin_probes() {
+    let workboard = FakeBackend::start("Workboard instructions.").await;
+    workboard.allow("synthetic-dashboard-token");
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config::from_yaml(&format!(
+        "bind: 127.0.0.1:0\ntoken: admin-fixture\nupstreams: [{{kind: openai, models: [fixture]}}]\nmcp:\n  servers:\n    - name: workboard\n      url: \"{}\"\n      connection_mode: per-agent\n",
+        workboard.url
+    ))
+    .unwrap();
+    let (listener, app) = server::build(config, dir.path().join("aiproxy.yaml"))
+        .await
+        .unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let daemon = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::new();
+    let direct = client
+        .post(format!("{base}/mcp/workboard"))
+        .bearer_auth("admin-fixture")
+        .header("x-mcp-upstream-token-workboard", "synthetic-dashboard-token")
+        .header("accept", "application/json, text/event-stream")
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+            "protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}
+        }}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(direct.status(), 503);
+    let details = client
+        .get(format!("{base}/api/mcp/servers/workboard/details"))
+        .bearer_auth("admin-fixture")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(details.status(), 409);
+    let start = client
+        .post(format!("{base}/api/mcp/servers/workboard/start"))
+        .bearer_auth("admin-fixture")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start.status(), 403);
+    let stop = client
+        .post(format!("{base}/api/mcp/servers/workboard/stop"))
+        .bearer_auth("admin-fixture")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stop.status(), 403);
+    let listing = client
+        .get(format!("{base}/api/mcp/servers"))
+        .bearer_auth("admin-fixture")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(listing.contains("workboard"));
+    assert!(!listing.contains("synthetic-dashboard-token"));
+    assert!(
+        workboard.requests().is_empty(),
+        "bypass probe reached upstream"
+    );
+    daemon.abort();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn per_agent_shutdown_during_call_cancels_without_replay() {
+    use std::{path::Path, process::Stdio, time::Duration};
+    use tokio::{
+        process::Command,
+        time::{sleep, timeout},
+    };
+
+    let workboard = FakeBackend::start("Workboard instructions.").await;
+    workboard.allow("synthetic-shutdown-token");
+    workboard.block_tool("blocked");
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("aiproxy.yaml");
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    std::fs::write(
+        &config,
+        format!(
+            "bind: 127.0.0.1:{port}\ntoken: admin-fixture\nupstreams: [{{kind: openai, models: [fixture]}}]\nmcp:\n  servers:\n    - name: workboard\n      url: \"{}\"\n      connection_mode: per-agent\n",
+            workboard.url
+        ),
+    )
+    .unwrap();
+    let base = format!("http://127.0.0.1:{port}");
+    let mut gateway = Command::new(env!("CARGO_BIN_EXE_aiproxy"))
+        .arg("--config")
+        .arg(&config)
+        .env("AIPROXY_RUNTIME_DIR", dir.path())
+        .stdout(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let client = reqwest::Client::new();
+    let deadline = Duration::from_secs(8);
+    timeout(deadline, async {
+        loop {
+            if client
+                .get(format!("{base}/healthz"))
+                .send()
+                .await
+                .is_ok_and(|response| response.status().is_success())
+            {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("gateway did not start");
+    let active_client = client.clone();
+    let active_url = format!("{base}/mcp");
+    let active = tokio::spawn(async move {
+        active_client
+            .post(&active_url)
+            .header("authorization", "Bearer admin-fixture")
+            .header("x-mcp-servers", "workboard")
+            .header("x-mcp-upstream-token-workboard", "synthetic-shutdown-token")
+            .json(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "workboard__blocked", "arguments": {}}
+            }))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+    });
+    timeout(deadline, workboard.wait_block_started())
+        .await
+        .expect("tool call did not reach upstream");
+    let pid = gateway.id().unwrap();
+    // SAFETY: kill takes integer arguments; a positive PID targets one process.
+    assert_eq!(
+        unsafe { libc::kill(pid.try_into().unwrap(), libc::SIGTERM) },
+        0
+    );
+    let status = timeout(deadline, gateway.wait())
+        .await
+        .expect("gateway did not exit during active call")
+        .unwrap();
+    assert!(status.success(), "gateway exited with {status}");
+    let response = timeout(deadline, active)
+        .await
+        .expect("active request did not finish")
+        .unwrap();
+    assert!(response.contains("error"), "{response}");
+    assert!(!response.contains("synthetic-shutdown-token"));
+    let requests = workboard.requests();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|record| record.method == "tools/call")
+            .count(),
+        1,
+        "shutdown replayed the call: {requests:?}"
+    );
+    assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    workboard.release_block();
 }

@@ -10,6 +10,7 @@ pub mod embeddings;
 pub mod mcp;
 mod mcp_admin;
 pub mod mcp_multiplexer;
+mod mcp_per_agent;
 mod mcp_registry;
 mod model_metadata;
 mod model_visibility;

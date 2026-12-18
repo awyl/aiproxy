@@ -383,6 +383,84 @@ No `X-MCP-Servers` header → include all servers (auth via `Authorization` head
 
 Individual `/mcp/<name>` endpoints remain available for single-server access. `/mcp` groups instructions from selected, authorized backends under `## <server name>`; the pi extension appends them to its system prompt.
 
+### Per-agent MCP upstreams
+
+Shared MCP servers are unchanged: each entry pools one upstream connection, and
+`api_key_env` names a gateway-side environment variable holding that shared
+upstream credential. Per-server `token`/`token_env` still controls access to the
+server through aiproxy, not upstream identity.
+
+For an upstream where each agent must act as its own account (for example
+standalone Workboard), add one static opt-in entry per upstream, regardless of
+agent count:
+
+```yaml
+mcp:
+  servers:
+    - name: workboard
+      url: http://127.0.0.1:3000/mcp
+      connection_mode: per-agent
+```
+
+`per-agent` aliases must match `[a-z0-9][a-z0-9-]*` and cannot collide
+case-insensitively with another configured server. The entry pins one HTTP(S)
+URL with no `command`, `args`, `env`, `api_key_env`, credentials or fragment.
+Plain HTTP is accepted only on trusted loopback (`localhost`, `127.0.0.0/8`,
+`::1`); use HTTPS elsewhere. Redirects are not followed for per-agent
+credentials. Each alias caches connections per client token (up to 32 live
+sessions; idle sessions are pruned lazily after 300s), and a missing or invalid
+token makes only that backend unavailable. Existing shared entries keep their
+pooled connection and `api_key_env` behavior.
+
+**Two trust hops.** Pi authenticates to the gateway's `/mcp` with the normal
+gateway token and adds `X-MCP-Upstream-Token-<alias>: <raw device token>` for
+each selected, configured per-agent alias. The gateway checks its own access
+policy, consumes that header, and sends a fresh `Authorization: Bearer <device
+token>` only to the alias's pinned upstream. The gateway bearer is never sent
+upstream, and per-agent headers are never forwarded to shared, unselected or
+unknown servers. Aiproxy is trusted while proxying and reads the device token;
+fingerprinting isolates cached sessions but does not hide the token from the
+proxy or authenticate the agent. Sharing a device token shares that identity
+and session.
+
+On each Pi host, keep the same global `~/.pi/agent/aiproxy.json` and supply the
+device secret only in that Pi process's environment, not in the gateway
+environment:
+
+```json
+{
+  "baseUrl": "http://127.0.0.1:9999/v1",
+  "apiKey": "$AIPROXY_TOKEN",
+  "mcpServers": "ctx7,workboard",
+  "mcpUpstreamTokenEnv": { "workboard": "WORKBOARD_TOKEN" }
+}
+```
+
+`mcpUpstreamTokenEnv` is global-only and maps aliases to environment variable
+names, never values. Pi reads the named variables once at startup, removes them
+from its own environment, and sends them only over the trusted MCP endpoint
+(HTTPS, or loopback HTTP from the global `baseUrl`). Project config can narrow
+`mcpServers` but cannot enable or retarget token forwarding. Missing or empty
+`WORKBOARD_TOKEN` leaves only `workboard` unavailable; shared tools keep working.
+
+**Enrollment and rotation.** Enroll each device directly with Workboard and
+store its issued device secret as `WORKBOARD_TOKEN` for that Pi instance.
+Distinct agents need separate accounts; pairing two devices to one account does
+not create two owners. To rotate, revoke the old device in Workboard and put the
+replacement device secret in that Pi instance's environment (restart Pi to
+re-read it). No aiproxy edit or restart is needed: the old token's next request
+fails upstream, and the replacement gets a fresh session. To roll back, remove
+the opt-in `connection_mode: per-agent` entry from `aiproxy.yaml` and its Pi
+mapping; never replace it with a shared `api_key_env` credential or shared
+account. A gateway restart drops all cached per-agent sessions; revoked tokens
+stay denied and valid tokens initialize fresh sessions.
+
+Workboard itself validates device tokens, accounts, grants and ownership, and
+requires its configured origin to be HTTPS-shaped with an exact `Host` (and
+matching `Origin` when supplied). Those upstream checks are outside aiproxy; the
+automated fake-server tests cover gateway isolation, not Workboard permissions
+or Host/Origin compatibility.
+
 ## Local embeddings
 
 CPU-only embedding via fastembed (ONNX). Models auto-download from HuggingFace on first request and unload after idle timeout — only the requested model is resident, keeping memory low.

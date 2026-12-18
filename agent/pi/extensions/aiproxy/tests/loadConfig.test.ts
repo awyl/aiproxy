@@ -76,6 +76,160 @@ describe("loadConfig precedence", () => {
   });
 });
 
+it("reads mcpUpstreamTokenEnv only from global config and consumes its private env", async () => {
+  writeGlobal({
+    baseUrl: "http://127.0.0.1:9999/v1",
+    apiKey: "$AIPROXY_TOKEN",
+    mcpServers: "ctx7,workboard",
+    mcpUpstreamTokenEnv: { workboard: "WORKBOARD_TOKEN" },
+  });
+  writeProject({
+    mcpServers: "ctx7,workboard,evil",
+    mcpUpstreamTokenEnv: { evil: "PROJECT_TOKEN", workboard: "PROJECT_WORKBOARD_TOKEN" },
+  });
+  process.env.AIPROXY_TOKEN = "synthetic-gateway-token";
+  process.env.WORKBOARD_TOKEN = "synthetic-workboard-token";
+  process.env.PROJECT_TOKEN = "synthetic-project-token";
+  process.env.PROJECT_WORKBOARD_TOKEN = "synthetic-project-workboard";
+  try {
+    const cfg = await load();
+    expect(cfg.mcpUpstreamTokens).toEqual({ workboard: "synthetic-workboard-token" });
+    expect(cfg.trustedMcpEndpoint).toBe("http://127.0.0.1:9999/mcp");
+    expect(cfg.globalMcpServers).toBe("ctx7,workboard");
+    expect(cfg.token).toBe("synthetic-gateway-token");
+    expect(process.env.WORKBOARD_TOKEN).toBeUndefined();
+    expect(process.env.PROJECT_TOKEN).toBe("synthetic-project-token");
+    expect(process.env.PROJECT_WORKBOARD_TOKEN).toBe("synthetic-project-workboard");
+  } finally {
+    delete process.env.AIPROXY_TOKEN;
+    delete process.env.WORKBOARD_TOKEN;
+    delete process.env.PROJECT_TOKEN;
+    delete process.env.PROJECT_WORKBOARD_TOKEN;
+  }
+});
+
+it("never exposes a mapped private env as project gateway auth", async () => {
+  writeGlobal({
+    baseUrl: "http://127.0.0.1:9999/v1",
+    mcpServers: "ctx7,workboard",
+    mcpUpstreamTokenEnv: { workboard: "WORKBOARD_TOKEN" },
+  });
+  writeProject({ apiKey: "$WORKBOARD_TOKEN" });
+  process.env.WORKBOARD_TOKEN = "synthetic-workboard-token";
+  try {
+    const cfg = await load();
+    expect(cfg.token).toBeUndefined();
+    expect(cfg.apiKey).toBe("");
+    expect(cfg.mcpUpstreamTokens).toEqual({ workboard: "synthetic-workboard-token" });
+    expect(process.env.WORKBOARD_TOKEN).toBeUndefined();
+  } finally {
+    delete process.env.WORKBOARD_TOKEN;
+  }
+});
+
+it("derives the trusted MCP endpoint only from protected global config", async () => {
+  writeGlobal({ baseUrl: "http://gateway.example:9999/v1" });
+  expect((await load()).trustedMcpEndpoint).toBeUndefined();
+  writeGlobal({ baseUrl: "https://gateway.example:9999/v1" });
+  expect((await load()).trustedMcpEndpoint).toBe("https://gateway.example:9999/mcp");
+  writeGlobal({ baseUrl: "http://127.0.0.1:9999/v1" });
+  writeProject({ baseUrl: "http://127.0.0.1:9999/project/v1" });
+  expect((await load()).trustedMcpEndpoint).toBe("http://127.0.0.1:9999/mcp");
+});
+
+it("reads mcpUpstreamTokenEnv only from global config and consumes its private env", async () => {
+  writeGlobal({
+    baseUrl: "http://127.0.0.1:9999/v1",
+    apiKey: "$AIPROXY_TOKEN",
+    mcpServers: "ctx7,workboard",
+    mcpUpstreamTokenEnv: { workboard: "WORKBOARD_TOKEN" },
+  });
+  writeProject({
+    mcpServers: "ctx7,workboard,evil",
+    mcpUpstreamTokenEnv: { evil: "PROJECT_TOKEN", workboard: "PROJECT_WORKBOARD_TOKEN" },
+  });
+  process.env.AIPROXY_TOKEN = "synthetic-gateway-token";
+  process.env.WORKBOARD_TOKEN = "synthetic-workboard-token";
+  process.env.PROJECT_TOKEN = "synthetic-project-token";
+  process.env.PROJECT_WORKBOARD_TOKEN = "synthetic-project-workboard";
+  try {
+    const cfg = await load();
+    expect(cfg.mcpUpstreamTokens).toEqual({ workboard: "synthetic-workboard-token" });
+    expect(cfg.trustedMcpEndpoint).toBe("http://127.0.0.1:9999/mcp");
+    expect(cfg.globalMcpServers).toBe("ctx7,workboard");
+    expect(cfg.token).toBe("synthetic-gateway-token");
+    expect(process.env.WORKBOARD_TOKEN).toBeUndefined();
+    expect(process.env.PROJECT_TOKEN).toBe("synthetic-project-token");
+    expect(process.env.PROJECT_WORKBOARD_TOKEN).toBe("synthetic-project-workboard");
+  } finally {
+    delete process.env.AIPROXY_TOKEN;
+    delete process.env.WORKBOARD_TOKEN;
+    delete process.env.PROJECT_TOKEN;
+    delete process.env.PROJECT_WORKBOARD_TOKEN;
+  }
+});
+
+it("never exposes a mapped private env as project gateway auth", async () => {
+  writeGlobal({
+    baseUrl: "http://127.0.0.1:9999/v1",
+    mcpServers: "ctx7,workboard",
+    mcpUpstreamTokenEnv: { workboard: "WORKBOARD_TOKEN" },
+  });
+  writeProject({ apiKey: "$WORKBOARD_TOKEN" });
+  process.env.WORKBOARD_TOKEN = "synthetic-workboard-token";
+  try {
+    const cfg = await load();
+    expect(cfg.token).toBeUndefined();
+    expect(cfg.apiKey).toBe("");
+    expect(cfg.mcpUpstreamTokens).toEqual({ workboard: "synthetic-workboard-token" });
+    expect(process.env.WORKBOARD_TOKEN).toBeUndefined();
+  } finally {
+    delete process.env.WORKBOARD_TOKEN;
+  }
+});
+
+it("derives the trusted MCP endpoint only from protected global config", async () => {
+  writeGlobal({ baseUrl: "http://gateway.example:9999/v1" });
+  expect((await load()).trustedMcpEndpoint).toBeUndefined();
+  writeGlobal({ baseUrl: "https://gateway.example:9999/v1" });
+  expect((await load()).trustedMcpEndpoint).toBe("https://gateway.example:9999/mcp");
+  writeGlobal({ baseUrl: "http://127.0.0.1:9999/v1" });
+  writeProject({ baseUrl: "http://127.0.0.1:9999/project/v1" });
+  expect((await load()).trustedMcpEndpoint).toBe("http://127.0.0.1:9999/mcp");
+});
+
+it("forbids gateway token envs as MCP upstream mappings and skips gateway-token values", async () => {
+  writeGlobal({
+    baseUrl: "http://127.0.0.1:9999/v1",
+    apiKey: "$GATEWAY_KEY",
+    mcpServers: "ctx7,workboard",
+    mcpUpstreamTokenEnv: {
+      gateway: "AIPROXY_TOKEN",
+      gkey: "GATEWAY_KEY",
+      workboard: "WORKBOARD_TOKEN",
+      same: "SAME_AS_GATEWAY",
+    },
+  });
+  process.env.AIPROXY_TOKEN = "synthetic-gateway-token";
+  process.env.GATEWAY_KEY = "synthetic-gateway-token";
+  process.env.WORKBOARD_TOKEN = "synthetic-workboard-token";
+  process.env.SAME_AS_GATEWAY = "synthetic-gateway-token";
+  try {
+    const cfg = await load();
+    expect(cfg.token).toBe("synthetic-gateway-token");
+    expect(cfg.mcpUpstreamTokens).toEqual({ workboard: "synthetic-workboard-token" });
+    expect(process.env.AIPROXY_TOKEN).toBe("synthetic-gateway-token");
+    expect(process.env.GATEWAY_KEY).toBe("synthetic-gateway-token");
+    expect(process.env.WORKBOARD_TOKEN).toBeUndefined();
+    expect(process.env.SAME_AS_GATEWAY).toBeUndefined();
+  } finally {
+    delete process.env.AIPROXY_TOKEN;
+    delete process.env.GATEWAY_KEY;
+    delete process.env.WORKBOARD_TOKEN;
+    delete process.env.SAME_AS_GATEWAY;
+  }
+});
+
 it("takes startup skill names and code trust only from the global file", async () => {
   writeGlobal({baseUrl:"http://host.containers.internal:9999/v1",loadSkills:"using-superpowers, ponytail,ponyTail,ponytail,, i-have-adhd",installSkills:"fixture, fixture, OTHER, another"});
   writeProject({baseUrl:"https://project.test/v1",loadSkills:"project-skill",installSkills:"project-install"});

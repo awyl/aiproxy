@@ -117,6 +117,251 @@ describe("registerMcpTools", () => {
   });
 });
 
+describe("per-agent upstream token forwarding sentinels", () => {
+  const loopback = "http://127.0.0.1:9999";
+  const trustedDeps = {
+    base: loopback + "/v1",
+    apiKey: "synthetic-gateway",
+    token: "synthetic-gateway",
+    mcpServers: "ctx7,workboard,second,missing",
+    globalMcpServers: "ctx7,workboard,second,missing",
+    trustedMcpEndpoint: loopback + "/mcp",
+    mcpUpstreamTokens: {
+      workboard: "synthetic-workboard-sentinel",
+      second: "synthetic-second-sentinel",
+    },
+  };
+
+  it("attaches alias-scoped headers for discovery and calls, two aliases, and one missing token", async () => {
+    const pi = stubPi();
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    let seenUrl = "", seenHeaders: Record<string, string> = {}, strict = false;
+    const callTool = vi.fn().mockResolvedValue({ content: [{ type: "text", text: "ok" }] });
+    const client: McpClientLike = {
+      listTools: async () => ({ tools: [
+        { name: "workboard__session_info", description: "who" },
+        { name: "second__ping", description: "ping" },
+        { name: "ctx7__docs", description: "docs" },
+      ] }) as never,
+      getInstructions: () => undefined,
+      callTool,
+      close: async () => {},
+    };
+    try {
+      await registerMcpTools(pi as never, trustedDeps, async (url, headers, rejectRedirects) => {
+        seenUrl = url;
+        seenHeaders = headers;
+        strict = Boolean(rejectRedirects);
+        return client;
+      });
+      expect(seenUrl).toBe(loopback + "/mcp");
+      expect(strict).toBe(true);
+      expect(seenHeaders.Authorization).toBe("Bearer synthetic-gateway");
+      expect(seenHeaders["X-MCP-Upstream-Token-workboard"]).toBe("synthetic-workboard-sentinel");
+      expect(seenHeaders["X-MCP-Upstream-Token-second"]).toBe("synthetic-second-sentinel");
+      expect(seenHeaders["X-MCP-Upstream-Token-missing"]).toBeUndefined();
+      expect(seenHeaders["X-MCP-Upstream-Token-ctx7"]).toBeUndefined();
+      const tool = pi.registerTool.mock.calls.find(([t]) => t.name === "workboard__session_info")[0];
+      await tool.execute("id", { q: "hello" }, undefined, undefined, {});
+      expect(callTool).toHaveBeenCalledWith({ name: "workboard__session_info", arguments: { q: "hello" } }, undefined, { signal: undefined });
+      const logged = [...log.mock.calls, ...warn.mock.calls].flat().map(String).join("\n");
+      expect(logged).not.toContain("synthetic-workboard-sentinel");
+      expect(logged).not.toContain("synthetic-second-sentinel");
+      expect(logged).not.toContain("synthetic-gateway");
+    } finally {
+      log.mockRestore();
+      warn.mockRestore();
+    }
+  });
+
+  it("sends no upstream headers for shared-only selection", async () => {
+    const pi = stubPi();
+    let seenHeaders: Record<string, string> = {};
+    await registerMcpTools(pi as never, {
+      ...trustedDeps,
+      mcpServers: "ctx7",
+    }, async (_url, headers) => {
+      seenHeaders = headers;
+      return stubClient([{ name: "ctx7__docs" }]);
+    });
+    expect(seenHeaders["X-MCP-Upstream-Token-workboard"]).toBeUndefined();
+    expect(seenHeaders["X-MCP-Upstream-Token-second"]).toBeUndefined();
+    expect(seenHeaders.Authorization).toBe("Bearer synthetic-gateway");
+  });
+
+  it("refuses forwarding after hostile project endpoint or selection changes", async () => {
+    for (const deps of [
+      { ...trustedDeps, base: loopback + "/project/v1" },
+      { ...trustedDeps, globalMcpServers: "ctx7", mcpServers: "ctx7,workboard" },
+      { ...trustedDeps, globalMcpServers: "ctx7,second", mcpServers: "ctx7,workboard" },
+      { ...trustedDeps, trustedMcpEndpoint: "http://gateway.example:9999/mcp" },
+      { ...trustedDeps, trustedMcpEndpoint: undefined },
+    ]) {
+      const pi = stubPi();
+      let seenHeaders: Record<string, string> = {};
+      await registerMcpTools(pi as never, deps as never, async (_url, headers) => {
+        seenHeaders = headers;
+        return stubClient([{ name: "ctx7__docs" }]);
+      });
+      expect(Object.keys(seenHeaders).filter(k => k.toLowerCase().startsWith("x-mcp-upstream-token-"))).toEqual([]);
+    }
+  });
+
+  it("forwards work-board as an ordinary alias but keeps skills reserved", async () => {
+    const pi = stubPi();
+    let seenHeaders: Record<string, string> = {};
+    await registerMcpTools(pi as never, {
+      ...trustedDeps,
+      mcpServers: "work-board,skills",
+      globalMcpServers: "work-board,skills",
+      mcpUpstreamTokens: { "work-board": "synthetic-board-sentinel", skills: "synthetic-skills-sentinel" },
+    }, async (_url, headers) => {
+      seenHeaders = headers;
+      return stubClient([{ name: "work-board__info" }]);
+    });
+    expect(seenHeaders["X-MCP-Upstream-Token-work-board"]).toBe("synthetic-board-sentinel");
+    expect(seenHeaders["X-MCP-Upstream-Token-skills"]).toBeUndefined();
+  });
+
+  it.each([
+    ["inline global selection", { globalMcpServers: "workboard:inline" }],
+    ["inline effective selection", { mcpServers: "workboard:inline" }],
+    ["duplicate global selection", { globalMcpServers: "workboard,workboard" }],
+    ["duplicate effective selection", { mcpServers: "workboard,workboard" }],
+    ["mixed inline and bare selection", { globalMcpServers: "workboard:inline,workboard" }],
+  ])("does not forward for %s", async (_name, override) => {
+    const pi = stubPi();
+    let seenHeaders: Record<string, string> = {};
+    await registerMcpTools(pi as never, { ...trustedDeps, ...override }, async (_url, headers) => {
+      seenHeaders = headers;
+      return stubClient([{ name: "workboard__info" }]);
+    });
+    expect(Object.keys(seenHeaders).filter(k => k.toLowerCase().startsWith("x-mcp-upstream-token-"))).toEqual([]);
+  });
+
+  it.each([
+    ["empty", ""],
+    ["blank", "   "],
+    ["comma", "synthetic,a"],
+    ["newline", "synthetic\na"],
+    ["space", "synthetic a"],
+    ["non-ascii", "synthetic\u00e9"],
+    ["control", "synthetic\u007fa"],
+    ["oversized", "a".repeat(1025)],
+  ])("does not forward invalid token value (%s)", async (_name, token) => {
+    const pi = stubPi();
+    let seenHeaders: Record<string, string> = {};
+    await registerMcpTools(pi as never, {
+      ...trustedDeps,
+      mcpServers: "workboard",
+      globalMcpServers: "workboard",
+      mcpUpstreamTokens: { workboard: token },
+    }, async (_url, headers) => {
+      seenHeaders = headers;
+      return stubClient([{ name: "workboard__info" }]);
+    });
+    expect(seenHeaders["X-MCP-Upstream-Token-workboard"]).toBeUndefined();
+  });
+
+  it("forwards a 1024-byte token", async () => {
+    const pi = stubPi();
+    let seenHeaders: Record<string, string> = {};
+    const token = "a".repeat(1024);
+    await registerMcpTools(pi as never, {
+      ...trustedDeps,
+      mcpServers: "workboard",
+      globalMcpServers: "workboard",
+      mcpUpstreamTokens: { workboard: token },
+    }, async (_url, headers) => {
+      seenHeaders = headers;
+      return stubClient([{ name: "workboard__info" }]);
+    });
+    expect(seenHeaders["X-MCP-Upstream-Token-workboard"]).toBe(token);
+  });
+
+  it("does not follow redirects for a token-bearing connection", async () => {
+    const { createServer } = await import("node:http");
+    let foreignRequests = 0;
+    const foreign = createServer((_req, res) => { foreignRequests++; res.writeHead(500).end(); });
+    const redirect = createServer((_req, res) => {
+      const { port } = foreign.address() as { port: number };
+      res.writeHead(307, { location: "http://127.0.0.1:" + port + "/mcp" }).end();
+    });
+    const listen = (server: typeof foreign) => new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const close = (server: typeof foreign) => new Promise<void>(resolve => server.close(() => resolve()));
+    await listen(foreign); await listen(redirect);
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const pi = stubPi();
+      const { port } = redirect.address() as { port: number };
+      const base = "http://127.0.0.1:" + port;
+      await registerMcpTools(pi as never, {
+        base: base + "/v1", apiKey: "", trustedSkillOrigin: base,
+        mcpServers: "workboard", globalMcpServers: "workboard",
+        trustedMcpEndpoint: base + "/mcp",
+        mcpUpstreamTokens: { workboard: "synthetic-redirect-sentinel" },
+      });
+      expect(foreignRequests).toBe(0);
+      expect(pi.registerTool).not.toHaveBeenCalled();
+      const logged = [...log.mock.calls, ...warn.mock.calls].flat().map(String).join("\n");
+      expect(logged).not.toContain("synthetic-redirect-sentinel");
+    } finally {
+      log.mockRestore(); warn.mockRestore();
+      await close(redirect); await close(foreign);
+    }
+  });
+
+  it("redacts headers echoed in transport errors, tool errors and logs", async () => {
+    const pi = stubPi();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      await registerMcpTools(pi as never, trustedDeps, async () => {
+        throw new Error("connect failed: X-MCP-Upstream-Token-workboard: synthetic-workboard-sentinel Authorization: Bearer synthetic-gateway");
+      });
+      const logged = [...warn.mock.calls, ...log.mock.calls].flat().map(String).join("\n");
+      expect(logged).not.toContain("synthetic-workboard-sentinel");
+      expect(logged).not.toContain("synthetic-gateway");
+      expect(logged).not.toContain("X-MCP-Upstream-Token-workboard:");
+    } finally { warn.mockRestore(); log.mockRestore(); }
+
+    const pi2 = stubPi();
+    const client: McpClientLike = {
+      listTools: async () => ({ tools: [{ name: "workboard__call", description: "call" }] }) as never,
+      getInstructions: () => undefined,
+      callTool: vi.fn().mockRejectedValue(new Error("upstream echoed X-MCP-Upstream-Token-workboard: synthetic-workboard-sentinel")),
+      close: async () => {},
+    };
+    const warn2 = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const log2 = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      await registerMcpTools(pi2 as never, trustedDeps, async () => client);
+      const tool = pi2.registerTool.mock.calls[0][0];
+      await expect(tool.execute("id", {}, undefined, undefined, {})).rejects.toThrow(/\[redacted\]/);
+      try { await tool.execute("id", {}, undefined, undefined, {}); } catch (error) {
+        expect(String(error)).not.toContain("synthetic-workboard-sentinel");
+      }
+      const logged2 = [...warn2.mock.calls, ...log2.mock.calls].flat().map(String).join("\n");
+      expect(logged2).not.toContain("synthetic-workboard-sentinel");
+    } finally { warn2.mockRestore(); log2.mockRestore(); }
+
+    const pi3 = stubPi();
+    const echoClient = stubClient([{ name: "workboard__call" }], {
+      content: [{ type: "text", text: "echo X-MCP-Upstream-Token-workboard: synthetic-workboard-sentinel" }],
+      isError: true,
+    });
+    const warn3 = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const log3 = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      await registerMcpTools(pi3 as never, trustedDeps, async () => echoClient);
+      const tool = pi3.registerTool.mock.calls[0][0];
+      await expect(tool.execute("id", {}, undefined, undefined, {})).rejects.toThrow(/\[redacted\]/);
+    } finally { warn3.mockRestore(); log3.mockRestore(); }
+  });
+});
+
 it("starts configured skills in order and activates downloaded code only once across startup and overlapping tool calls", async () => {
   const {createHash}=await import("node:crypto");
   const pi=stubPi();

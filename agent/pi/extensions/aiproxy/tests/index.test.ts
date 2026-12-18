@@ -84,6 +84,48 @@ describe("index (glue)", () => {
     }
   });
 
+  it("keeps private upstream tokens out of provider requests, logs and child environments", async () => {
+    const { spawnSync } = await import("node:child_process");
+    const { readFileSync } = await import("node:fs");
+    const cfgPath = join(home, ".pi", "agent", "aiproxy.json");
+    const original = readFileSync(cfgPath, "utf8");
+    writeFileSync(cfgPath, JSON.stringify({
+      baseUrl: "http://127.0.0.1:9999/v1",
+      apiKey: "$AIPROXY_TOKEN",
+      mcpUpstreamTokenEnv: { workboard: "WORKBOARD_TOKEN" },
+    }));
+    const beforeGateway = process.env.AIPROXY_TOKEN;
+    const beforeWorkboard = process.env.WORKBOARD_TOKEN;
+    process.env.AIPROXY_TOKEN = "synthetic-index-gateway";
+    process.env.WORKBOARD_TOKEN = "synthetic-index-workboard";
+    const realFetch = globalThis.fetch;
+    const seen: Array<{ url: string; headers: Record<string, string> }> = [];
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      seen.push({ url: String(url), headers: Object.fromEntries(new Headers(init?.headers).entries()) });
+      return new Response(JSON.stringify({ data: [] }), { status: 200, headers: { "content-type": "application/json" } });
+    }) as typeof fetch;
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const { default: factory } = await import("../index.ts");
+      const pi = { registerTool: vi.fn(), registerProvider: vi.fn(), registerCommand: vi.fn(), on: vi.fn() };
+      await factory(pi as never);
+      expect(process.env.WORKBOARD_TOKEN).toBeUndefined();
+      expect(JSON.stringify(seen)).not.toContain("synthetic-index-workboard");
+      expect(JSON.stringify(seen)).toContain("Bearer synthetic-index-gateway");
+      const child = spawnSync(process.execPath, ["-e", "process.stdout.write(process.env.WORKBOARD_TOKEN ?? '')"], { env: process.env, encoding: "utf8" });
+      expect(child.stdout).toBe("");
+      const logged = [...log.mock.calls, ...warn.mock.calls].flat().map(String).join("\n");
+      expect(logged).not.toContain("synthetic-index-workboard");
+    } finally {
+      log.mockRestore(); warn.mockRestore();
+      globalThis.fetch = realFetch;
+      writeFileSync(cfgPath, original);
+      if (beforeGateway === undefined) delete process.env.AIPROXY_TOKEN; else process.env.AIPROXY_TOKEN = beforeGateway;
+      if (beforeWorkboard === undefined) delete process.env.WORKBOARD_TOKEN; else process.env.WORKBOARD_TOKEN = beforeWorkboard;
+    }
+  });
+
   it("does not touch the env when no config exists", async () => {
     h.home = join(home, "does-not-exist");
     try {

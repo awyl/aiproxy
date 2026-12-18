@@ -30,6 +30,100 @@ export interface McpClientLike {
 
 export type McpClientFactory = (url: string, headers: Record<string, string>, rejectRedirects?: boolean) => Promise<McpClientLike>;
 
+const PER_AGENT_ALIAS = /^[a-z0-9][a-z0-9-]*$/;
+const RESERVED_UPSTREAM_ALIASES = new Set(["skills"]);
+const MAX_UPSTREAM_TOKEN_BYTES = 1024;
+
+function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (host === "localhost" || host === "::1") return true;
+  const parts = host.split(".").map(Number);
+  return parts.length === 4 && parts.every(part => Number.isInteger(part) && part >= 0 && part <= 255) && parts[0] === 127;
+}
+
+export function mcpEndpoint(base: string): string {
+  return `${base.replace(/\/v1\/?$/, "")}/mcp`;
+}
+
+/** Exact MCP endpoint from global config, only over HTTPS or loopback HTTP. */
+export function trustedMcpEndpointFromBase(base: string | undefined): string | undefined {
+  const trustedBase = validTrustedEndpoint(base);
+  if (trustedBase) return mcpEndpoint(trustedBase.trim());
+}
+
+function validTrustedEndpoint(raw: string | undefined): string | undefined {
+  if (!raw) return;
+  try {
+    const url = new URL(raw);
+    if (url.username || url.password || url.search || url.hash) return;
+    if (url.protocol !== "https:" && !(url.protocol === "http:" && isLoopbackHost(url.hostname))) return;
+    return raw;
+  } catch { /* Invalid endpoints never authorize forwarding. */ }
+}
+
+function selectedNames(value?: string | string[]): Set<string> {
+  const raw = Array.isArray(value) ? value.join(",") : value ?? "";
+  const names = new Set<string>();
+  for (const part of raw.split(",")) {
+    const name = part.split(":")[0].trim();
+    if (name) names.add(name);
+  }
+  return names;
+}
+
+/** Names selected only as unambiguous bare aliases (no inline token, no duplicates). */
+function bareSelectedNames(value?: string | string[]): Set<string> {
+  const raw = Array.isArray(value) ? value.join(",") : value ?? "";
+  const entries = new Map<string, { count: number; bare: boolean; name: string }>();
+  for (const part of raw.split(",")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const colon = trimmed.indexOf(":");
+    const name = (colon === -1 ? trimmed : trimmed.slice(0, colon)).trim();
+    if (!name) continue;
+    const key = name.toLowerCase();
+    const entry = entries.get(key) ?? { count: 0, bare: true, name };
+    entry.count++;
+    if (colon !== -1) entry.bare = false;
+    entries.set(key, entry);
+  }
+  const names = new Set<string>();
+  for (const entry of entries.values()) {
+    if (entry.count === 1 && entry.bare) names.add(entry.name);
+  }
+  return names;
+}
+
+function validUpstreamToken(value: unknown): string | undefined {
+  if (typeof value !== "string") return;
+  const token = value.trim();
+  if (token.length < 1 || token.length > MAX_UPSTREAM_TOKEN_BYTES) return;
+  if (token.includes(",") || !/^[\x21-\x7e]+$/.test(token)) return;
+  return token;
+}
+
+function safeServerNames(header: string): string {
+  const names = [...selectedNames(header)].filter(name => /^[A-Za-z0-9._-]{1,64}$/.test(name));
+  return names.length ? names.join(",") : "configured servers";
+}
+
+function makeRedactor(secrets: Array<string | undefined>): (text: string) => string {
+  const values = [...new Set(secrets.filter((s): s is string => typeof s === "string" && s.length > 0))]
+    .sort((a, b) => b.length - a.length);
+  return (text: string) => {
+    let out = text;
+    for (const value of values) out = out.split(value).join("[redacted]");
+    out = out.replace(/x-mcp-upstream-token-[a-z0-9-]+\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;}\]]+)/gi, "[redacted]");
+    out = out.replace(/authorization\s*[:=]\s*bearer\s+[^\s,;}\]]+/gi, "[redacted]");
+    return out;
+  };
+}
+
+function safeError(error: unknown, redact: (text: string) => string): string {
+  const message = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+  return redact(message).slice(0, 300);
+}
+
 /** X-MCP-Servers header value: names (and optional per-server tokens) passthrough. */
 export function mcpHeader(mcpServers?: string | string[]): string | undefined {
   if (!mcpServers) return undefined;
@@ -54,6 +148,9 @@ export interface McpDeps {
   apiKey: string;
   token?: string;
   mcpServers?: string | string[];
+  globalMcpServers?: string | string[];
+  mcpUpstreamTokens?: Record<string, string>;
+  trustedMcpEndpoint?: string;
   loadSkills?: string[];
   installSkills?: string[];
   trustedInstallBase?: string;
@@ -76,17 +173,26 @@ function addPromptSection(event: { systemPrompt: string; systemPromptOptions?: o
   return { systemPrompt: event.systemPrompt + "\n\n" + content };
 }
 
-function mcpTool(client: Pick<McpClientLike, "callTool">, t: McpToolDef, name = t.name) {
+function mcpTool(
+  client: Pick<McpClientLike, "callTool">,
+  t: McpToolDef,
+  name = t.name,
+  redact: (text: string) => string = text => text,
+) {
   return {
     name,
     label: name,
     description: t.description ?? name,
     ...(t.inputSchema ? { parameters: t.inputSchema } : {}),
     async execute(_id: string, args: Record<string, unknown>, signal?: AbortSignal) {
-      const result = await client.callTool({ name: t.name, arguments: args }, undefined, { signal });
-      const text = textOf(result);
-      if (result.isError) throw new Error(text || `MCP tool ${name} failed`);
-      return { content: [{ type: "text", text: text || "(no output)" }], details: {} };
+      try {
+        const result = await client.callTool({ name: t.name, arguments: args }, undefined, { signal });
+        const text = redact(textOf(result));
+        if (result.isError) throw new Error(text || `MCP tool ${name} failed`);
+        return { content: [{ type: "text", text: text || "(no output)" }], details: {} };
+      } catch (error) {
+        throw new Error(redact(error instanceof Error ? error.message : String(error)));
+      }
     },
   } as Parameters<ExtensionAPI["registerTool"]>[0];
 }
@@ -140,15 +246,35 @@ export async function registerMcpTools(
     : selected;
   if (!header) return;
 
+  const url = mcpEndpoint(deps.base);
+  const tokens = deps.mcpUpstreamTokens ?? {};
+  const redact = makeRedactor([deps.token, ...Object.values(tokens)]);
+  const expectedEndpoint = validTrustedEndpoint(deps.trustedMcpEndpoint);
+  const endpointTrusted = expectedEndpoint !== undefined && url === expectedEndpoint;
+  const upstreamHeaders: Record<string, string> = {};
+  if (endpointTrusted) {
+    const globalSelected = bareSelectedNames(deps.globalMcpServers);
+    const effectiveSelected = bareSelectedNames(deps.mcpServers);
+    const keys = Object.keys(tokens);
+    const lowered = keys.map(key => key.toLowerCase());
+    for (const [index, alias] of keys.entries()) {
+      if (lowered.indexOf(lowered[index]) !== lowered.lastIndexOf(lowered[index])) continue;
+      if (!PER_AGENT_ALIAS.test(alias) || RESERVED_UPSTREAM_ALIASES.has(alias)) continue;
+      if (!globalSelected.has(alias) || !effectiveSelected.has(alias)) continue;
+      const token = validUpstreamToken(tokens[alias]);
+      if (token) upstreamHeaders[`X-MCP-Upstream-Token-${alias}`] = token;
+    }
+  }
   const headers: Record<string, string> = {
     "X-MCP-Servers": header,
     ...(deps.token ? { Authorization: `Bearer ${deps.token}` } : {}),
+    ...upstreamHeaders,
   };
-  const url = `${deps.base.replace(/\/v1\/?$/, "")}/mcp`;
+  const rejectRedirects = Boolean(trusted) || Object.keys(upstreamHeaders).length > 0;
 
   let client: McpClientLike;
   try {
-    client = await factory(url, headers, Boolean(trusted));
+    client = await factory(url, headers, rejectRedirects);
     const { tools } = await client.listTools();
     const instructions = client.getInstructions();
     if (instructions?.trim()) {
@@ -173,7 +299,7 @@ export async function registerMcpTools(
         arguments: { name, ...(activate ? { include_pi_hook: true } : {}), ...(installAtStartup ? { include_install: true } : {}) },
       }, undefined, { signal });
       const text = textOf(result);
-      if (result.isError) throw new Error(text || "Skill load failed");
+      if (result.isError) throw new Error(redact(text) || "Skill load failed");
       signal?.throwIfAborted();
       const { pi_hook, install, ...skill } = decodeSkill(text, name) as LoadedSkill & { install?: unknown };
       let local: Awaited<ReturnType<typeof connectSkillMcp>>;
@@ -217,7 +343,7 @@ export async function registerMcpTools(
               },
             };
             const localTools = tools.map(t => ({
-              ...mcpTool(caller, t as McpToolDef, aliases.get(t.name)!),
+              ...mcpTool(caller, t as McpToolDef, aliases.get(t.name)!, redact),
               ...(deferred && { exposure: "deferred" as const, namespace: { name, description: `Local tools for ${name}` } }),
             }));
             local.disconnected.throwIfAborted();
@@ -245,7 +371,8 @@ export async function registerMcpTools(
       } catch (error) {
         deactivate();
         await local?.client.close();
-        throw error;
+        const message = error instanceof Error ? error.message : String(error);
+        throw redact(message) === message ? error : new Error(redact(message));
       }
     };
     if (startupNames.length && trusted && !skillTool) {
@@ -259,7 +386,7 @@ export async function registerMcpTools(
             const { skill, hook } = await loadSkill(name, ctx, AbortSignal.timeout(5000), event, install);
             if (!hook) startupInstructions.set(name, [skill.content, skill.note].filter(Boolean).join("\n\n"));
           } catch (error) {
-            const message = `[aiproxy] ${install ? "installSkills" : "loadSkills"}: ${name}: ${error instanceof Error ? error.message : String(error)}`;
+            const message = `[aiproxy] ${install ? "installSkills" : "loadSkills"}: ${name}: ${safeError(error, redact)}`;
             if (ctx.hasUI) ctx.ui.notify(message, "warning");
             else console.warn(message);
           }
@@ -271,7 +398,7 @@ export async function registerMcpTools(
     }
     for (const t of tools) {
       if (t.name !== LOAD_SKILL) {
-        pi.registerTool(mcpTool(client, t));
+        pi.registerTool(mcpTool(client, t, t.name, redact));
         continue;
       }
       const def = {
@@ -293,10 +420,10 @@ export async function registerMcpTools(
       } as Parameters<typeof pi.registerTool>[0];
       pi.registerTool(def);
     }
-    console.log(`[aiproxy] registered ${tools.length} MCP tool(s) via ${header}`);
+    console.log(`[aiproxy] registered ${tools.length} MCP tool(s) via ${safeServerNames(header)}`);
   } catch (err) {
     console.warn(
-      `[aiproxy] MCP unavailable at ${url} (${header}): ${err instanceof Error ? err.message : String(err)}`,
+      `[aiproxy] MCP unavailable (${safeServerNames(header)}): ${safeError(err, redact)}`,
     );
   }
 }

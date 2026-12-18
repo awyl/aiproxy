@@ -90,6 +90,7 @@ pub(crate) struct Entry {
     pub upstream_token: Option<String>,
     pub(crate) generation: watch::Sender<u64>,
     pub(crate) backend: Mutex<Option<crate::mcp::Backend>>,
+    pub(crate) per_agent: crate::mcp_per_agent::Pool,
     pub(crate) problem: RwLock<Option<String>>,
 }
 
@@ -132,6 +133,7 @@ impl Entry {
             upstream_token,
             generation: watch::channel(u64::from(enabled)).0,
             backend: Mutex::new(None),
+            per_agent: Default::default(),
             problem: RwLock::new(None),
         }
     }
@@ -223,9 +225,17 @@ impl McpRegistry {
         self.allow_stdio
     }
 
+    fn per_agent_alias_collision(&self, name: &str) -> bool {
+        self.yaml
+            .values()
+            .any(|entry| entry.cfg.is_per_agent() && entry.cfg.name.eq_ignore_ascii_case(name))
+    }
+
     fn blocked(&self, config: &ManagedConfig) -> Option<&'static str> {
         if self.yaml.contains_key(&config.name) {
             Some("A YAML server now uses this name.")
+        } else if self.per_agent_alias_collision(&config.name) {
+            Some("A per-agent YAML server uses this name.")
         } else if config.command.is_some() && !self.allow_stdio {
             Some("Dashboard stdio is disabled in YAML.")
         } else {
@@ -307,7 +317,10 @@ impl McpRegistry {
         let _update = self.while_running().await?;
         let name = config.name.clone();
         let mut saved = self.managed.read().unwrap().saved.clone();
-        if self.yaml.contains_key(&name) || saved.contains_key(&name) {
+        if self.yaml.contains_key(&name)
+            || saved.contains_key(&name)
+            || self.per_agent_alias_collision(&name)
+        {
             return Err(RegistryError::Duplicate);
         }
         if let Some(reason) = self.blocked(&config) {
@@ -368,14 +381,31 @@ impl McpRegistry {
 pub(crate) struct Lease {
     entry: Arc<Entry>,
     epoch: u64,
+    per_agent: Option<crate::mcp_per_agent::PerAgentLease>,
 }
 
 impl Entry {
     pub fn lease(self: &Arc<Self>) -> Option<Lease> {
+        if self.cfg.is_per_agent() {
+            return None;
+        }
         let epoch = *self.generation.borrow();
         (epoch % 2 == 1).then(|| Lease {
             entry: self.clone(),
             epoch,
+            per_agent: None,
+        })
+    }
+
+    pub fn per_agent_lease(self: &Arc<Self>, upstream_token: String) -> Option<Lease> {
+        if !self.cfg.is_per_agent() {
+            return None;
+        }
+        let epoch = *self.generation.borrow();
+        (epoch % 2 == 1).then(|| Lease {
+            entry: self.clone(),
+            epoch,
+            per_agent: Some(crate::mcp_per_agent::PerAgentLease::new(upstream_token)),
         })
     }
 
@@ -383,11 +413,50 @@ impl Entry {
         if let Some(mut backend) = self.backend.lock().await.take() {
             let _ = backend.client.close().await;
         }
+        self.per_agent.close_all().await;
         *self.problem.write().unwrap() = None;
     }
 }
 
 impl Lease {
+    async fn run_shared<T, F, Fut>(
+        &self,
+        allow_connect: bool,
+        action: F,
+    ) -> Result<T, rmcp::ErrorData>
+    where
+        F: FnOnce(rmcp::Peer<rmcp::RoleClient>) -> Fut,
+        Fut: std::future::Future<Output = Result<T, rmcp::ErrorData>> + Send,
+    {
+        let peer = {
+            let mut slot = self.entry.backend.lock().await;
+            if allow_connect {
+                if slot
+                    .as_ref()
+                    .is_some_and(|backend| backend.client.is_transport_closed())
+                {
+                    *slot = None;
+                }
+                if slot.is_none() {
+                    let backend = tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        crate::mcp::connect_backend(&self.entry),
+                    )
+                    .await
+                    .map_err(|_| {
+                        rmcp::ErrorData::internal_error("MCP initialization timed out", None)
+                    })??;
+                    *slot = Some(backend);
+                }
+            }
+            slot.as_ref()
+                .filter(|backend| !backend.client.is_transport_closed())
+                .map(|backend| backend.client.peer().clone())
+                .ok_or_else(|| rmcp::ErrorData::internal_error("No live MCP connection", None))?
+        };
+        action(peer).await
+    }
+
     async fn run<T, F, Fut>(&self, allow_connect: bool, action: F) -> Result<T, rmcp::ErrorData>
     where
         F: FnOnce(rmcp::Peer<rmcp::RoleClient>) -> Fut,
@@ -400,24 +469,17 @@ impl Lease {
                 return Err(rmcp::ErrorData::internal_error("MCP server was stopped", None));
             }
             value = async {
-                let peer = {
-                    let mut slot = self.entry.backend.lock().await;
-                    if allow_connect {
-                    if slot.as_ref().is_some_and(|backend| backend.client.is_transport_closed()) {
-                        *slot = None;
-                    }
-                    if slot.is_none() {
-                        let backend = tokio::time::timeout(
-                            std::time::Duration::from_secs(10), crate::mcp::connect_backend(&self.entry)
-                        ).await.map_err(|_| rmcp::ErrorData::internal_error("MCP initialization timed out", None))??;
-                        *slot = Some(backend);
-                    }
-                    }
-                    slot.as_ref().filter(|backend| !backend.client.is_transport_closed())
-                        .map(|backend| backend.client.peer().clone())
-                        .ok_or_else(|| rmcp::ErrorData::internal_error("No live MCP connection", None))?
-                };
-                action(peer).await
+                if let Some(lease) = &self.per_agent {
+                    self.entry.per_agent.run(
+                        &self.entry,
+                        lease.key(),
+                        lease.token(),
+                        allow_connect,
+                        action,
+                    ).await
+                } else {
+                    self.run_shared(allow_connect, action).await
+                }
             } => value,
         };
         // Re-check under the watch read guard so Stop cannot race a late result.
@@ -428,7 +490,7 @@ impl Lease {
                 None,
             ));
         }
-        if allow_connect {
+        if allow_connect && self.per_agent.is_none() {
             *self.entry.problem.write().unwrap() =
                 result.as_ref().err().map(|e| e.message.to_string());
         }
@@ -477,10 +539,26 @@ impl Lease {
     }
 
     pub async fn instructions(&self) -> Result<Option<String>, rmcp::ErrorData> {
-        self.run(true, |peer| async move {
-            Ok(peer.peer_info().and_then(|info| info.instructions.clone()))
-        })
-        .await
+        if self.per_agent.is_some() {
+            self.run(true, |peer| async move {
+                // Revalidate revoked credentials before returning cached metadata.
+                tokio::time::timeout(std::time::Duration::from_secs(10), peer.list_tools(None))
+                    .await
+                    .map_err(|_| {
+                        rmcp::ErrorData::internal_error("MCP metadata revalidation timed out", None)
+                    })?
+                    .map_err(|_| {
+                        rmcp::ErrorData::internal_error("MCP metadata revalidation failed", None)
+                    })?;
+                Ok(peer.peer_info().and_then(|info| info.instructions.clone()))
+            })
+            .await
+        } else {
+            self.run(true, |peer| async move {
+                Ok(peer.peer_info().and_then(|info| info.instructions.clone()))
+            })
+            .await
+        }
     }
 
     pub async fn list_tools(&self) -> Result<rmcp::model::ListToolsResult, rmcp::ErrorData> {
@@ -594,5 +672,42 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         assert!(registry.set_enabled("remote", true).await.is_err());
         assert!(!registry.find("remote").unwrap().enabled());
+    }
+
+    #[tokio::test]
+    async fn per_agent_auth_registry_blocks_shared_lease_and_reassignment() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("servers.json");
+        let cfg: McpConfig = serde_yaml::from_str(
+            "servers:\n  - name: workboard\n    url: http://127.0.0.1:3000/mcp\n    connection_mode: per-agent\n",
+        )
+        .unwrap();
+        let saved = serde_json::json!({
+            "WorkBoard": {
+                "config": {"name": "WorkBoard", "url": "http://127.0.0.1:9000/mcp"},
+                "enabled": true
+            }
+        });
+        std::fs::write(&path, saved.to_string()).unwrap();
+        let registry = McpRegistry::open(&cfg, path).unwrap();
+        let entry = registry.find("workboard").unwrap();
+        assert!(entry.cfg.is_per_agent());
+        assert!(entry.lease().is_none());
+        assert!(registry.find("WorkBoard").is_none());
+        for name in ["WorkBoard", "WORKBOARD"] {
+            assert!(registry.add(remote(name)).await.is_err(), "{name}");
+        }
+        let shared = McpRegistry::new(
+            &McpConfig {
+                servers: vec![McpServerConfig {
+                    name: "shared".into(),
+                    url: Some("http://127.0.0.1:9000/mcp".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            dir.path().join("shared.json"),
+        );
+        assert!(shared.find("shared").unwrap().lease().is_some());
     }
 }

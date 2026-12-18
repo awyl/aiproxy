@@ -148,6 +148,10 @@ upstreams:
 mcp:
   # allow_dashboard_stdio: true  # permits dashboard admins to run commands as aiproxy
   servers:
+    # connection_mode: shared (default if omitted), or per-agent (remote HTTP only).
+    # Shared: use api_key_env if the upstream needs a token.
+    # Per-agent: the client supplies its own upstream token; do not set api_key_env.
+
     # stdio backend: proxy spawns the child and re-exposes it at /mcp/filesystem
     - name: filesystem
       command: npx
@@ -170,10 +174,17 @@ mcp:
     #   args: ["-y", "mcp-searxng"]
     #   token_env: SEARXNG_MCP_TOKEN  # requires this token instead of global
 
+    # Per-agent upstream: select `workboard` explicitly on /mcp and send the
+    # agent's device token in X-MCP-Upstream-Token-workboard.
+    # Use HTTPS for non-loopback URLs.
+    # - name: workboard
+    #   url: http://127.0.0.1:3000/mcp
+    #   connection_mode: per-agent
+
   # MCP multiplexer: single /mcp endpoint aggregates multiple servers.
   # Use X-MCP-Servers header to select servers and pass per-server tokens:
   #   X-MCP-Servers: searxng:searxng_token,ctx7,grep:grep_token
-  # No header → include all servers (auth via Authorization header).
+  # No header → include eligible shared servers only (auth via Authorization).
 
   # DNS rebinding allowlist for the streamable-HTTP server.
   # Clients connecting via a hostname not in this list get rejected.

@@ -1,7 +1,11 @@
 // ── MCP multiplexer: aggregate multiple backends under /mcp ────────────────
 
+use crate::config::McpServerConfig;
 use crate::mcp::{
     McpServerEntry, check_server_auth, parse_mcp_servers_header, resolve_check_token,
+};
+pub use crate::mcp_per_agent::{
+    IDLE_TIMEOUT as PER_AGENT_IDLE_TIMEOUT, MAX_SLOTS as PER_AGENT_MAX_SLOTS,
 };
 use crate::mcp_registry::McpRegistry;
 use axum::Router;
@@ -30,6 +34,64 @@ fn extract_auth_token(headers: &HeaderMap) -> Option<String> {
     val.strip_prefix("Bearer ").map(String::from)
 }
 
+/// Maximum accepted length in bytes of one X-MCP-Upstream-Token-<alias> value.
+pub(crate) const MAX_UPSTREAM_TOKEN_HEADER_BYTES: usize = 1024;
+
+/// Result of the per-request authorization gate.
+#[derive(PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+pub(crate) enum ServerAccess {
+    Shared,
+    PerAgent { upstream_token: String },
+}
+
+fn per_agent_upstream_token(headers: &HeaderMap, alias: &str) -> Option<String> {
+    let name = HeaderName::from_bytes(format!("x-mcp-upstream-token-{alias}").as_bytes()).ok()?;
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let value = value.to_str().ok()?;
+    if value.is_empty()
+        || value.len() > MAX_UPSTREAM_TOKEN_HEADER_BYTES
+        || value.contains(',')
+        || !value.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return None;
+    }
+    Some(value.to_string())
+}
+
+/// Authorize one selected server before any lease is obtained. Shared entries
+/// keep the existing gateway policy; per-agent entries require a nonempty
+/// effective gateway token matching the Authorization bearer, explicit alias
+/// selection, and exactly one well-formed alias-scoped upstream token header.
+pub(crate) fn authorize_server(
+    cfg: &McpServerConfig,
+    entry: &McpServerEntry,
+    auth_token: Option<&str>,
+    global_token: &Option<String>,
+    headers: &HeaderMap,
+    explicitly_selected: bool,
+) -> Option<ServerAccess> {
+    let effective = cfg.effective_token(global_token);
+    if cfg.is_per_agent() {
+        if !explicitly_selected || entry.token.is_some() {
+            return None;
+        }
+        let required = effective.filter(|token| !token.is_empty())?;
+        if !check_server_auth(auth_token, &Some(required)) {
+            return None;
+        }
+        let upstream_token = per_agent_upstream_token(headers, &cfg.name)?;
+        Some(ServerAccess::PerAgent { upstream_token })
+    } else {
+        let check_token = resolve_check_token(entry, auth_token);
+        check_server_auth(check_token.as_deref(), &effective).then_some(ServerAccess::Shared)
+    }
+}
+
 /// Build the multiplexed /mcp route.
 pub fn mcp_multiplex_route() -> Router<McpMultiplexState> {
     Router::new()
@@ -46,6 +108,7 @@ async fn mcp_multiplex_handler(
     let auth_token = extract_auth_token(&headers);
 
     // Parse X-MCP-Servers header (or default to all servers)
+    let explicitly_selected = headers.get("x-mcp-servers").is_some();
     let entries = match headers.get("x-mcp-servers") {
         Some(val) => {
             let s = val.to_str().unwrap_or("");
@@ -78,12 +141,20 @@ async fn mcp_multiplex_handler(
         .iter()
         .filter_map(|entry| {
             let server = state.registry.find(&entry.name)?;
-            let check_token = resolve_check_token(entry, auth_token.as_deref());
-            let effective = server.cfg.effective_token(&state.global_token);
-            if !check_server_auth(check_token.as_deref(), &effective) {
-                return None;
-            }
-            Some((&entry.name, server.lease()?))
+            let lease = match authorize_server(
+                &server.cfg,
+                entry,
+                auth_token.as_deref(),
+                &state.global_token,
+                &headers,
+                explicitly_selected,
+            )? {
+                ServerAccess::Shared => server.lease()?,
+                ServerAccess::PerAgent { upstream_token } => {
+                    server.per_agent_lease(upstream_token)?
+                }
+            };
+            Some((&entry.name, lease))
         })
         .collect();
 
@@ -249,6 +320,7 @@ mod tests {
             api_key_env: None,
             token: None,
             token_env: None,
+            ..Default::default()
         }
     }
 
@@ -441,6 +513,629 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("no access")
+        );
+    }
+
+    fn per_agent_server(name: &str, url: &str) -> McpServerConfig {
+        serde_yaml::from_str(&format!(
+            "name: {name}\nurl: \"{url}\"\nconnection_mode: per-agent\n"
+        ))
+        .unwrap()
+    }
+
+    fn shared_http_server(name: &str, url: &str) -> McpServerConfig {
+        serde_yaml::from_str(&format!("name: {name}\nurl: \"{url}\"\n")).unwrap()
+    }
+
+    async fn counting_fixture() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                        )
+                        .await;
+                });
+            }
+        });
+        (format!("http://{addr}/mcp"), hits)
+    }
+
+    fn tools_call_request(tool: &str, headers: &[(&str, &str)]) -> Request<Body> {
+        let mut builder = Request::builder()
+            .uri("/mcp")
+            .method("POST")
+            .header("content-type", "application/json");
+        for (k, v) in headers {
+            builder = builder.header(*k, *v);
+        }
+        builder
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": tool}
+                })
+                .to_string(),
+            ))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn per_agent_auth_invalid_requests_never_connect() {
+        use std::sync::atomic::Ordering;
+        let (url, hits) = counting_fixture().await;
+        let state = test_state(
+            vec![per_agent_server("workboard", &url)],
+            Some("gw-token".into()),
+        );
+        let oversized = "a".repeat(1025);
+        let cases: Vec<(&str, Vec<(&str, &str)>)> = vec![
+            (
+                "missing gateway auth",
+                vec![
+                    ("x-mcp-servers", "workboard"),
+                    ("x-mcp-upstream-token-workboard", "synthetic-device-token"),
+                ],
+            ),
+            (
+                "wrong gateway bearer",
+                vec![
+                    ("authorization", "Bearer wrong-token"),
+                    ("x-mcp-servers", "workboard"),
+                    ("x-mcp-upstream-token-workboard", "synthetic-device-token"),
+                ],
+            ),
+            (
+                "missing explicit selection",
+                vec![
+                    ("authorization", "Bearer gw-token"),
+                    ("x-mcp-upstream-token-workboard", "synthetic-device-token"),
+                ],
+            ),
+            (
+                "unselected alias",
+                vec![
+                    ("authorization", "Bearer gw-token"),
+                    ("x-mcp-servers", "other"),
+                    ("x-mcp-upstream-token-workboard", "synthetic-device-token"),
+                ],
+            ),
+            (
+                "inline alias token",
+                vec![
+                    ("authorization", "Bearer gw-token"),
+                    ("x-mcp-servers", "workboard:gw-token"),
+                    ("x-mcp-upstream-token-workboard", "synthetic-device-token"),
+                ],
+            ),
+            (
+                "missing upstream header",
+                vec![
+                    ("authorization", "Bearer gw-token"),
+                    ("x-mcp-servers", "workboard"),
+                ],
+            ),
+            (
+                "empty upstream header",
+                vec![
+                    ("authorization", "Bearer gw-token"),
+                    ("x-mcp-servers", "workboard"),
+                    ("x-mcp-upstream-token-workboard", ""),
+                ],
+            ),
+            (
+                "malformed bearer prefix",
+                vec![
+                    ("authorization", "Bearer gw-token"),
+                    ("x-mcp-servers", "workboard"),
+                    (
+                        "x-mcp-upstream-token-workboard",
+                        "Bearer synthetic-device-token",
+                    ),
+                ],
+            ),
+            (
+                "comma joined values",
+                vec![
+                    ("authorization", "Bearer gw-token"),
+                    ("x-mcp-servers", "workboard"),
+                    ("x-mcp-upstream-token-workboard", "synthetic-a,synthetic-b"),
+                ],
+            ),
+            (
+                "oversized header",
+                vec![
+                    ("authorization", "Bearer gw-token"),
+                    ("x-mcp-servers", "workboard"),
+                    ("x-mcp-upstream-token-workboard", oversized.as_str()),
+                ],
+            ),
+            (
+                "unknown alias header",
+                vec![
+                    ("authorization", "Bearer gw-token"),
+                    ("x-mcp-servers", "workboard"),
+                    ("x-mcp-upstream-token-other", "synthetic-device-token"),
+                ],
+            ),
+        ];
+        for (label, headers) in cases {
+            let app = mcp_multiplex_route().with_state(state.clone());
+            let (status, body) = send(app, mcp_request_with_headers("tools/list", &headers)).await;
+            assert_eq!(status, StatusCode::OK, "{label}");
+            assert_eq!(body["result"]["tools"], json!([]), "{label}");
+            let app = mcp_multiplex_route().with_state(state.clone());
+            let (_, body) = send(app, tools_call_request("workboard__ping", &headers)).await;
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("no access"),
+                "{label}: {body}"
+            );
+            assert_eq!(hits.load(Ordering::SeqCst), 0, "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn per_agent_auth_duplicate_case_insensitive_headers_never_connect() {
+        use std::sync::atomic::Ordering;
+        let (url, hits) = counting_fixture().await;
+        let state = test_state(
+            vec![per_agent_server("workboard", &url)],
+            Some("gw-token".into()),
+        );
+        let headers = [
+            ("authorization", "Bearer gw-token"),
+            ("x-mcp-servers", "workboard"),
+            ("X-MCP-Upstream-Token-Workboard", "synthetic-a"),
+            ("x-mcp-upstream-token-workboard", "synthetic-b"),
+        ];
+        let app = mcp_multiplex_route().with_state(state.clone());
+        let (status, body) = send(app, mcp_request_with_headers("tools/list", &headers)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"]["tools"], json!([]));
+        let app = mcp_multiplex_route().with_state(state);
+        let (_, body) = send(app, tools_call_request("workboard__ping", &headers)).await;
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("no access")
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn per_agent_auth_requires_nonempty_effective_gateway_token() {
+        use std::sync::atomic::Ordering;
+        let (url, hits) = counting_fixture().await;
+        let state = test_state(vec![per_agent_server("workboard", &url)], None);
+        let headers = [
+            ("authorization", "Bearer anything"),
+            ("x-mcp-servers", "workboard"),
+            ("x-mcp-upstream-token-workboard", "synthetic-device-token"),
+        ];
+        let app = mcp_multiplex_route().with_state(state.clone());
+        let (status, body) = send(app, mcp_request_with_headers("tools/list", &headers)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"]["tools"], json!([]));
+        let app = mcp_multiplex_route().with_state(state);
+        let (_, body) = send(app, tools_call_request("workboard__ping", &headers)).await;
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("no access")
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn per_agent_auth_alias_scoped_header_not_reused_across_aliases() {
+        use std::sync::atomic::Ordering;
+        let (workboard_url, workboard_hits) = counting_fixture().await;
+        let (other_url, other_hits) = counting_fixture().await;
+        let state = test_state(
+            vec![
+                per_agent_server("workboard", &workboard_url),
+                per_agent_server("other", &other_url),
+            ],
+            Some("gw-token".into()),
+        );
+        let headers = [
+            ("authorization", "Bearer gw-token"),
+            ("x-mcp-servers", "workboard,other"),
+            ("x-mcp-upstream-token-other", "synthetic-other-token"),
+        ];
+        let app = mcp_multiplex_route().with_state(state.clone());
+        let (status, body) = send(app, mcp_request_with_headers("tools/list", &headers)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"]["tools"], json!([]));
+        let app = mcp_multiplex_route().with_state(state);
+        let (_, body) = send(app, tools_call_request("workboard__ping", &headers)).await;
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("no access")
+        );
+        assert_eq!(workboard_hits.load(Ordering::SeqCst), 0);
+        assert!(other_hits.load(Ordering::SeqCst) > 0);
+    }
+
+    #[tokio::test]
+    async fn per_agent_auth_shared_dispatch_still_works() {
+        use std::sync::atomic::Ordering;
+        let (shared_url, shared_hits) = counting_fixture().await;
+        let (per_agent_url, per_agent_hits) = counting_fixture().await;
+        let state = test_state(
+            vec![
+                shared_http_server("shared", &shared_url),
+                per_agent_server("workboard", &per_agent_url),
+            ],
+            Some("gw-token".into()),
+        );
+        let headers = [
+            ("authorization", "Bearer gw-token"),
+            ("x-mcp-servers", "shared,workboard"),
+            ("x-mcp-upstream-token-workboard", "synthetic-device-token"),
+        ];
+        let app = mcp_multiplex_route().with_state(state);
+        let (status, _) = send(app, mcp_request_with_headers("tools/list", &headers)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(shared_hits.load(Ordering::SeqCst) > 0);
+        assert!(per_agent_hits.load(Ordering::SeqCst) > 0);
+    }
+
+    #[tokio::test]
+    async fn per_agent_auth_direct_route_and_admin_probe_cannot_take_shared_lease() {
+        use std::sync::atomic::Ordering;
+        let (url, hits) = counting_fixture().await;
+        let state = test_state(
+            vec![per_agent_server("workboard", &url)],
+            Some("gw-token".into()),
+        );
+        let app = crate::mcp::mcp_router(
+            state.registry.clone(),
+            Some("gw-token".into()),
+            "127.0.0.1",
+            &[],
+        );
+        let req = Request::builder()
+            .uri("/mcp/workboard")
+            .method("POST")
+            .header("authorization", "Bearer gw-token")
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let app = crate::mcp_admin::router(state.registry.clone());
+        let req = Request::builder()
+            .uri("/api/mcp/servers/workboard/details")
+            .method("GET")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    fn gate_headers(entries: &[(&str, &str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for (name, value) in entries {
+            headers.append(
+                axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                axum::http::HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        headers
+    }
+
+    fn selected(name: &str, inline: Option<&str>) -> McpServerEntry {
+        McpServerEntry {
+            name: name.into(),
+            token: inline.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn per_agent_auth_gate_authorizes_valid_request() {
+        let cfg = per_agent_server("workboard", "http://127.0.0.1:3000/mcp");
+        let headers = gate_headers(&[("X-MCP-Upstream-Token-Workboard", "synthetic-device-token")]);
+        assert_eq!(
+            authorize_server(
+                &cfg,
+                &selected("workboard", None),
+                Some("gw-token"),
+                &Some("gw-token".into()),
+                &headers,
+                true,
+            ),
+            Some(ServerAccess::PerAgent {
+                upstream_token: "synthetic-device-token".into()
+            })
+        );
+        let unknown =
+            gate_headers(&[("x-mcp-upstream-token-workboard", "opaque-unknown-token-123")]);
+        assert_eq!(
+            authorize_server(
+                &cfg,
+                &selected("workboard", None),
+                Some("gw-token"),
+                &Some("gw-token".into()),
+                &unknown,
+                true,
+            ),
+            Some(ServerAccess::PerAgent {
+                upstream_token: "opaque-unknown-token-123".into()
+            }),
+            "unknown well-formed tokens pass the local gate for upstream validation"
+        );
+    }
+
+    #[test]
+    fn per_agent_auth_gate_two_aliases_keep_tokens_separate() {
+        let workboard = per_agent_server("workboard", "http://127.0.0.1:3000/mcp");
+        let other = per_agent_server("other", "http://127.0.0.1:3001/mcp");
+        let headers = gate_headers(&[
+            ("x-mcp-upstream-token-workboard", "synthetic-workboard"),
+            ("x-mcp-upstream-token-other", "synthetic-other"),
+        ]);
+        let global = Some("gw-token".into());
+        assert_eq!(
+            authorize_server(
+                &workboard,
+                &selected("workboard", None),
+                Some("gw-token"),
+                &global,
+                &headers,
+                true,
+            ),
+            Some(ServerAccess::PerAgent {
+                upstream_token: "synthetic-workboard".into()
+            })
+        );
+        assert_eq!(
+            authorize_server(
+                &other,
+                &selected("other", None),
+                Some("gw-token"),
+                &global,
+                &headers,
+                true,
+            ),
+            Some(ServerAccess::PerAgent {
+                upstream_token: "synthetic-other".into()
+            })
+        );
+        let only_other = gate_headers(&[("x-mcp-upstream-token-other", "synthetic-other")]);
+        assert_eq!(
+            authorize_server(
+                &workboard,
+                &selected("workboard", None),
+                Some("gw-token"),
+                &global,
+                &only_other,
+                true,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn per_agent_auth_gate_rejects_invalid_gateway() {
+        let cfg = per_agent_server("workboard", "http://127.0.0.1:3000/mcp");
+        let headers = gate_headers(&[("x-mcp-upstream-token-workboard", "synthetic-device-token")]);
+        let entry = selected("workboard", None);
+        assert_eq!(
+            authorize_server(&cfg, &entry, Some("gw-token"), &None, &headers, true),
+            None,
+            "no effective gateway token must fail closed"
+        );
+        assert_eq!(
+            authorize_server(
+                &cfg,
+                &entry,
+                Some("gw-token"),
+                &Some(String::new()),
+                &headers,
+                true
+            ),
+            None,
+            "empty gateway token must fail closed"
+        );
+        assert_eq!(
+            authorize_server(&cfg, &entry, None, &Some("gw-token".into()), &headers, true),
+            None
+        );
+        assert_eq!(
+            authorize_server(
+                &cfg,
+                &entry,
+                Some("wrong"),
+                &Some("gw-token".into()),
+                &headers,
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            authorize_server(
+                &cfg,
+                &entry,
+                Some("gw-token"),
+                &Some("gw-token".into()),
+                &headers,
+                false
+            ),
+            None,
+            "explicit alias selection is required"
+        );
+        assert_eq!(
+            authorize_server(
+                &cfg,
+                &selected("workboard", Some("gw-token")),
+                Some("gw-token"),
+                &Some("gw-token".into()),
+                &headers,
+                true
+            ),
+            None,
+            "inline per-agent alias token is rejected"
+        );
+        assert_eq!(
+            authorize_server(
+                &cfg,
+                &selected("workboard", Some("gw-token")),
+                None,
+                &Some("gw-token".into()),
+                &headers,
+                true
+            ),
+            None,
+            "inline token cannot replace Authorization bearer"
+        );
+        let per_server_token = per_agent_server("workboard", "http://127.0.0.1:3000/mcp");
+        let mut per_server_token = per_server_token;
+        per_server_token.token = Some("server-gw-token".into());
+        assert_eq!(
+            authorize_server(
+                &per_server_token,
+                &entry,
+                Some("server-gw-token"),
+                &Some("gw-token".into()),
+                &headers,
+                true
+            ),
+            Some(ServerAccess::PerAgent {
+                upstream_token: "synthetic-device-token".into()
+            }),
+            "effective per-server gateway token is accepted"
+        );
+    }
+
+    #[test]
+    fn per_agent_auth_gate_rejects_bad_upstream_headers() {
+        let cfg = per_agent_server("workboard", "http://127.0.0.1:3000/mcp");
+        let entry = selected("workboard", None);
+        let global = Some("gw-token".into());
+        let oversized = "a".repeat(1025);
+        let cases: Vec<(&str, HeaderMap)> = vec![
+            ("missing", gate_headers(&[])),
+            (
+                "empty",
+                gate_headers(&[("x-mcp-upstream-token-workboard", "")]),
+            ),
+            (
+                "bearer prefix",
+                gate_headers(&[(
+                    "x-mcp-upstream-token-workboard",
+                    "Bearer synthetic-device-token",
+                )]),
+            ),
+            (
+                "whitespace",
+                gate_headers(&[("x-mcp-upstream-token-workboard", "synthetic device token")]),
+            ),
+            (
+                "comma joined",
+                gate_headers(&[("x-mcp-upstream-token-workboard", "synthetic-a,synthetic-b")]),
+            ),
+            (
+                "oversized",
+                gate_headers(&[("x-mcp-upstream-token-workboard", oversized.as_str())]),
+            ),
+            (
+                "duplicate same case",
+                gate_headers(&[
+                    ("x-mcp-upstream-token-workboard", "synthetic-a"),
+                    ("x-mcp-upstream-token-workboard", "synthetic-b"),
+                ]),
+            ),
+            (
+                "duplicate case-insensitive",
+                gate_headers(&[
+                    ("X-MCP-Upstream-Token-Workboard", "synthetic-a"),
+                    ("x-mcp-upstream-token-workboard", "synthetic-b"),
+                ]),
+            ),
+            (
+                "other alias",
+                gate_headers(&[("x-mcp-upstream-token-other", "synthetic-other")]),
+            ),
+        ];
+        for (label, headers) in cases {
+            assert_eq!(
+                authorize_server(&cfg, &entry, Some("gw-token"), &global, &headers, true),
+                None,
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn per_agent_auth_gate_shared_unchanged() {
+        let open = test_server("shared");
+        let headers = gate_headers(&[("x-mcp-upstream-token-workboard", "synthetic-device-token")]);
+        assert_eq!(
+            authorize_server(
+                &open,
+                &selected("shared", None),
+                None,
+                &None,
+                &headers,
+                false
+            ),
+            Some(ServerAccess::Shared)
+        );
+        let locked = test_server_with_token("shared", "server-token");
+        assert_eq!(
+            authorize_server(
+                &locked,
+                &selected("shared", Some("server-token")),
+                None,
+                &Some("gw-token".into()),
+                &headers,
+                true
+            ),
+            Some(ServerAccess::Shared),
+            "inline shared gateway token still works"
+        );
+        assert_eq!(
+            authorize_server(
+                &locked,
+                &selected("shared", None),
+                Some("server-token"),
+                &Some("gw-token".into()),
+                &headers,
+                true
+            ),
+            Some(ServerAccess::Shared)
+        );
+        assert_eq!(
+            authorize_server(
+                &locked,
+                &selected("shared", Some("wrong")),
+                Some("server-token"),
+                &Some("gw-token".into()),
+                &headers,
+                true
+            ),
+            None
         );
     }
 }

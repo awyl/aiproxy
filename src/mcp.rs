@@ -22,6 +22,15 @@ pub(crate) struct Backend {
     pub client: RunningService<rmcp::RoleClient, ClientInfo>,
 }
 
+#[derive(Debug)]
+struct NoRetry;
+
+impl rmcp::transport::common::client_side_sse::SseRetryPolicy for NoRetry {
+    fn retry(&self, _current_times: usize) -> Option<std::time::Duration> {
+        None
+    }
+}
+
 pub(crate) async fn connect_backend(entry: &Entry) -> Result<Backend, ErrorData> {
     let cfg = &entry.cfg;
     let info = ClientInfo::new(
@@ -59,6 +68,39 @@ pub(crate) async fn connect_backend(entry: &Entry) -> Result<Backend, ErrorData>
             None,
         ));
     };
+    Ok(Backend { client })
+}
+
+pub(crate) async fn connect_per_agent_backend(
+    entry: &Entry,
+    token: &str,
+) -> Result<Backend, ErrorData> {
+    let cfg = &entry.cfg;
+    let Some(url) = &cfg.url else {
+        return Err(ErrorData::invalid_params(
+            "per-agent server has no url",
+            None,
+        ));
+    };
+    let info = ClientInfo::new(
+        ClientCapabilities::default(),
+        Implementation::new("aiproxy", env!("CARGO_PKG_VERSION")),
+    );
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .pool_max_idle_per_host(0)
+        .build()
+        .map_err(|_| ErrorData::internal_error("remote MCP client setup failed", None))?;
+    let mut config = StreamableHttpClientTransportConfig::with_uri(url.clone());
+    config.auth_header = Some(token.to_string());
+    config.reinit_on_expired_session = false;
+    config.retry_config = Arc::new(NoRetry);
+    let transport = StreamableHttpClientTransport::with_client(client, config);
+    let client = rmcp::serve_client(info, transport).await.map_err(|_| {
+        ErrorData::internal_error("remote MCP connection or initialization failed", None)
+    })?;
     Ok(Backend { client })
 }
 
