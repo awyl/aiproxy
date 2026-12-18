@@ -190,6 +190,13 @@ impl UsageTracker {
             .insert(provider.to_string(), (data, now));
     }
 
+    /// Latest future reset among exhausted windows in a provider's snapshot.
+    pub async fn exhausted_reset_at(&self, provider: &str, now: u64) -> Option<u64> {
+        let inner = self.inner.read().await;
+        let (data, updated_at_millis) = inner.get(provider)?;
+        exhausted_reset_at_in(data, updated_at_millis / 1000, now)
+    }
+
     pub async fn snapshot(&self) -> Vec<ProviderUsage> {
         self.inner
             .read()
@@ -222,6 +229,16 @@ fn normalize_window_label(label: &str, window_minutes: Option<i64>) -> String {
         "monthly" | "month" => "30d".into(),
         _ => label.into(),
     }
+}
+
+fn exhausted_reset_at_in(data: &UsageData, updated_at_secs: u64, now: u64) -> Option<u64> {
+    data.windows
+        .iter()
+        .filter(|w| w.used_percent.is_some_and(|p| p >= 100.0))
+        .filter_map(|w| w.reset_secs.filter(|&secs| secs > 0))
+        .map(|secs| updated_at_secs.saturating_add(secs))
+        .filter(|&reset_at| reset_at > now)
+        .max()
 }
 
 fn now_millis() -> u64 {
@@ -600,9 +617,8 @@ struct OcGoUsageWindows {
 
 #[derive(Debug, Deserialize)]
 struct OcGoUsageMeter {
-    // The response also carries `status` ("ok" | "rate-limited"); it is not
-    // interpreted — `percent` already carries the pressure — so it is not
-    // parsed. Unknown JSON fields are ignored by serde.
+    #[serde(default)]
+    status: Option<String>,
     #[serde(default)]
     percent: Option<f64>,
     #[serde(rename = "resetsAt", default)]
@@ -625,9 +641,14 @@ fn parse_opencode_go_usage(body: &str, now: i64) -> Result<UsageData, String> {
         (meters.monthly, "30d", 43200),
     ] {
         let Some(m) = meter else { continue };
+        let used_percent = if m.status.as_deref() == Some("rate-limited") {
+            Some(100.0)
+        } else {
+            m.percent.map(normalize_percent)
+        };
         windows.push(UsageWindow {
             label: label.to_string(),
-            used_percent: m.percent.map(normalize_percent),
+            used_percent,
             reset_secs: oc_go_reset_secs(m.resets_at.as_deref(), now),
             window_minutes: Some(minutes),
         });
@@ -1461,6 +1482,100 @@ mod tests {
         let now = 1_790_979_600;
         assert!(parse_opencode_go_usage(r#"{"usage":{}}"#, now).is_err());
         assert!(parse_opencode_go_usage("not json", now).is_err());
+    }
+
+    // -- alias failover usage reset tests --
+    #[test]
+    fn exhausted_usage_uses_latest_reset_window() {
+        let data = UsageData {
+            windows: vec![
+                UsageWindow {
+                    label: "5h".into(),
+                    used_percent: Some(100.0),
+                    reset_secs: Some(30),
+                    window_minutes: Some(300),
+                },
+                UsageWindow {
+                    label: "7d".into(),
+                    used_percent: Some(100.0),
+                    reset_secs: Some(120),
+                    window_minutes: Some(10080),
+                },
+                UsageWindow {
+                    label: "30d".into(),
+                    used_percent: Some(50.0),
+                    reset_secs: Some(999),
+                    window_minutes: Some(43200),
+                },
+                UsageWindow {
+                    label: "past".into(),
+                    used_percent: Some(100.0),
+                    reset_secs: Some(5),
+                    window_minutes: None,
+                },
+                UsageWindow {
+                    label: "zero".into(),
+                    used_percent: Some(100.0),
+                    reset_secs: Some(0),
+                    window_minutes: None,
+                },
+            ],
+            pools: vec![],
+        };
+        assert_eq!(exhausted_reset_at_in(&data, 1000, 1010), Some(1120));
+        assert_eq!(exhausted_reset_at_in(&data, 1000, 1000), Some(1120));
+        let not_exhausted = UsageData {
+            windows: vec![UsageWindow {
+                label: "5h".into(),
+                used_percent: Some(50.0),
+                reset_secs: Some(30),
+                window_minutes: Some(300),
+            }],
+            pools: vec![],
+        };
+        assert_eq!(exhausted_reset_at_in(&not_exhausted, 1000, 1000), None);
+    }
+
+    #[test]
+    fn opencode_rate_limited_status_is_treated_as_exhausted() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-10-03T00:00:00.000Z")
+            .unwrap()
+            .timestamp();
+        let body = r#"{"usage":{"rolling":{"status":"rate-limited","percent":100,"resetsAt":"2026-10-03T00:10:00.000Z"}}}"#;
+        let usage = parse_opencode_go_usage(body, now).unwrap();
+        assert_eq!(usage.windows[0].used_percent, Some(100.0));
+        let body_low = r#"{"usage":{"rolling":{"status":"rate-limited","percent":42,"resetsAt":"2026-10-03T00:10:00.000Z"}}}"#;
+        let usage_low = parse_opencode_go_usage(body_low, now).unwrap();
+        assert_eq!(usage_low.windows[0].used_percent, Some(100.0));
+    }
+
+    #[tokio::test]
+    async fn exhausted_reset_at_reads_tracker_snapshot() {
+        let tracker = UsageTracker::new();
+        let now = now_secs() as u64;
+        tracker
+            .update(
+                "opencode-go",
+                UsageData {
+                    windows: vec![UsageWindow {
+                        label: "5h".into(),
+                        used_percent: Some(100.0),
+                        reset_secs: Some(3600),
+                        window_minutes: Some(300),
+                    }],
+                    pools: vec![],
+                },
+            )
+            .await;
+        let got = tracker
+            .exhausted_reset_at("opencode-go", now)
+            .await
+            .expect("exhausted");
+        assert!(
+            got >= now + 3599 && got <= now + 3601,
+            "unexpected reset {got}"
+        );
+        assert!(tracker.exhausted_reset_at("missing", now).await.is_none());
     }
 
     #[test]

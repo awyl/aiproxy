@@ -217,13 +217,25 @@ impl OpencodeGoProvider {
             .map_err(|e| ProviderError::Transport(format!("opencode-go {}: {e}", ctx.model)))?;
         let status = resp.status();
         if !status.is_success() {
+            let headers = resp.headers().clone();
             let body: Value = resp
                 .json()
                 .await
                 .unwrap_or_else(|_| json!({"error": {"message": "opencode-go upstream error"}}));
+            let reset_at = if status.as_u16() == 429 {
+                crate::rate_limit::reset_at_from_http(
+                    crate::config::UpstreamKind::OpencodeGo,
+                    &headers,
+                    &body,
+                    crate::rate_limit::now_unix(),
+                )
+            } else {
+                None
+            };
             return Err(ProviderError::Http {
                 status: status.as_u16(),
                 body,
+                reset_at,
             });
         }
         // Extract rate-limit headers (OpenAI-compatible format)
@@ -289,6 +301,7 @@ impl Provider for OpencodeGoProvider {
             return Err(ProviderError::Http {
                 status: status.as_u16(),
                 body,
+                reset_at: None,
             });
         }
         Ok(body["data"]
@@ -345,12 +358,24 @@ impl Provider for OpencodeGoProvider {
             .map_err(|e| ProviderError::Transport(format!("opencode-go {}: {e}", ctx.model)))?;
         let status = resp.status();
         if !status.is_success() {
+            let headers = resp.headers().clone();
             let body: Value = resp.json().await.unwrap_or_else(
                 |_| json!({"type": "error", "error": {"message": "opencode-go upstream error"}}),
             );
+            let reset_at = if status.as_u16() == 429 {
+                crate::rate_limit::reset_at_from_http(
+                    crate::config::UpstreamKind::OpencodeGo,
+                    &headers,
+                    &body,
+                    crate::rate_limit::now_unix(),
+                )
+            } else {
+                None
+            };
             return Err(ProviderError::Http {
                 status: status.as_u16(),
                 body,
+                reset_at,
             });
         }
         // Extract rate-limit headers

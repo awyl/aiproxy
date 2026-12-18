@@ -245,6 +245,7 @@ async fn assemble(
         token: token.clone(),
         subscriptions,
         usage: usage.clone(),
+        alias_cooldowns: Default::default(),
         codex_managers: codex_managers.clone(),
         codex_auth_base: codex.auth_base_url.clone(),
         codex_flows: Default::default(),

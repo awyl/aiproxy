@@ -9,7 +9,28 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[derive(Debug, Default)]
 pub struct AliasStore {
     path: Option<PathBuf>,
-    mappings: Mutex<BTreeMap<String, String>>,
+    mappings: Mutex<BTreeMap<String, AliasTargets>>,
+}
+
+pub type AliasTargets = Vec<String>;
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum TargetInput {
+    One(String),
+    Many(Vec<String>),
+}
+
+fn normalize(map: BTreeMap<String, TargetInput>) -> BTreeMap<String, AliasTargets> {
+    map.into_iter()
+        .map(|(id, input)| {
+            let targets = match input {
+                TargetInput::One(target) => vec![target],
+                TargetInput::Many(targets) => targets,
+            };
+            (id, targets)
+        })
+        .collect()
 }
 
 impl AliasStore {
@@ -19,7 +40,7 @@ impl AliasStore {
 
     pub fn load(path: PathBuf) -> io::Result<Self> {
         let map = match fs::read(&path) {
-            Ok(raw) => serde_json::from_slice(&raw).map_err(io::Error::other)?,
+            Ok(raw) => normalize(serde_json::from_slice(&raw).map_err(io::Error::other)?),
             Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
             Err(e) => return Err(e),
         };
@@ -34,22 +55,25 @@ impl AliasStore {
         self.path.as_deref()
     }
 
-    pub(crate) fn target(&self, alias: &str) -> Option<String> {
+    pub fn targets(&self, alias: &str) -> Option<AliasTargets> {
         self.mappings.lock().unwrap().get(alias).cloned()
     }
 
-    pub fn snapshot(&self) -> BTreeMap<String, String> {
+    pub fn snapshot(&self) -> BTreeMap<String, AliasTargets> {
         self.mappings.lock().unwrap().clone()
     }
 
-    pub fn replace(&self, map: BTreeMap<String, String>) -> io::Result<()> {
+    pub fn replace(&self, map: BTreeMap<String, AliasTargets>) -> io::Result<()> {
         self.replace_checked(map, |_, _| Ok(()))
     }
 
     pub(crate) fn replace_checked(
         &self,
-        map: BTreeMap<String, String>,
-        validate: impl FnOnce(&BTreeMap<String, String>, &BTreeMap<String, String>) -> io::Result<()>,
+        map: BTreeMap<String, AliasTargets>,
+        validate: impl FnOnce(
+            &BTreeMap<String, AliasTargets>,
+            &BTreeMap<String, AliasTargets>,
+        ) -> io::Result<()>,
     ) -> io::Result<()> {
         validate_structure(&map)?;
         let mut active = self.mappings.lock().unwrap();
@@ -99,8 +123,8 @@ pub(crate) fn persist_json(path: &Path, value: &impl serde::Serialize) -> io::Re
     result
 }
 
-pub(crate) fn validate_structure(map: &BTreeMap<String, String>) -> io::Result<()> {
-    for (id, target) in map {
+pub(crate) fn validate_structure(map: &BTreeMap<String, AliasTargets>) -> io::Result<()> {
+    for (id, targets) in map {
         let name = id.strip_prefix("default/").unwrap_or("");
         if name.is_empty()
             || matches!(name, "." | "..")
@@ -112,19 +136,29 @@ pub(crate) fn validate_structure(map: &BTreeMap<String, String>) -> io::Result<(
                 "invalid alias '{id}'; use default/<name> with letters, digits, dot, underscore or hyphen"
             )));
         }
-        let Some((provider, model)) = target.split_once('/') else {
-            return Err(invalid(format!(
-                "invalid target '{target}'; use upstream/model"
-            )));
-        };
-        if provider.is_empty()
-            || provider == "default"
-            || provider == "embeddings-local"
-            || model.is_empty()
-        {
-            return Err(invalid(format!(
-                "alias '{id}' must target a real inference model, not '{target}'"
-            )));
+        if targets.is_empty() {
+            return Err(invalid(format!("alias '{id}' needs at least one target")));
+        }
+        for (index, target) in targets.iter().enumerate() {
+            let Some((provider, model)) = target.split_once('/') else {
+                return Err(invalid(format!(
+                    "invalid target '{target}'; use upstream/model"
+                )));
+            };
+            if provider.is_empty()
+                || provider == "default"
+                || provider == "embeddings-local"
+                || model.is_empty()
+            {
+                return Err(invalid(format!(
+                    "alias '{id}' must target a real inference model, not '{target}'"
+                )));
+            }
+            if targets[..index].contains(target) {
+                return Err(invalid(format!(
+                    "alias '{id}' lists target '{target}' more than once"
+                )));
+            }
         }
     }
     Ok(())
@@ -169,9 +203,10 @@ fn aliases_response(
     registry: &crate::discovery::ModelRegistry,
 ) -> (axum::http::HeaderMap, axum::Json<serde_json::Value>) {
     let available = registry.alias_models();
-    let aliases: Vec<_> = registry.aliases().snapshot().into_iter().map(|(id, target)| {
-        let surface = available.iter().find(|(m, t)| m.id == id && *t == target).map(|(m, _)| m.surface.as_str());
-        serde_json::json!({"id":id,"target":target,"surface":surface,"available":surface.is_some()})
+    let aliases: Vec<_> = registry.aliases().snapshot().into_iter().map(|(id, targets)| {
+        let surface = available.iter().find(|(m, _)| m.id == id).map(|(m, _)| m.surface.as_str());
+        let target = targets.first().cloned().unwrap_or_default();
+        serde_json::json!({"id":id,"target":target,"targets":targets,"surface":surface,"available":surface.is_some()})
     }).collect();
     let mut headers = axum::http::HeaderMap::new();
     headers.insert(
@@ -196,7 +231,7 @@ pub async fn aliases_api(
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SaveAliases {
-    aliases: BTreeMap<String, String>,
+    aliases: BTreeMap<String, TargetInput>,
 }
 
 pub async fn save_aliases(
@@ -204,7 +239,8 @@ pub async fn save_aliases(
     axum::Json(body): axum::Json<SaveAliases>,
 ) -> ApiResult {
     let registry = state.registry.clone();
-    tokio::task::spawn_blocking(move || registry.replace_aliases(body.aliases))
+    let aliases = normalize(body.aliases);
+    tokio::task::spawn_blocking(move || registry.replace_aliases(aliases))
         .await
         .map_err(|e| api_error(axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))?
         .map_err(|e| {
@@ -324,7 +360,7 @@ mod http_tests {
             .registry
             .replace_aliases(BTreeMap::from([(
                 "default/fast".into(),
-                "openai/gpt-4o".into(),
+                vec!["openai/gpt-4o".into()],
             )]))
             .unwrap();
         let (status, body) = management(
@@ -353,9 +389,15 @@ mod http_tests {
         state
             .registry
             .replace_aliases(BTreeMap::from([
-                ("default/fast".into(), "openai/gpt-4o".into()),
-                ("default/writer".into(), "anthropic/claude-sonnet-4".into()),
-                ("default/planner".into(), "opencode-go/grok-4.6".into()),
+                ("default/fast".into(), vec!["openai/gpt-4o".into()]),
+                (
+                    "default/writer".into(),
+                    vec!["anthropic/claude-sonnet-4".into()],
+                ),
+                (
+                    "default/planner".into(),
+                    vec!["opencode-go/grok-4.6".into()],
+                ),
             ]))
             .unwrap();
         state
@@ -394,6 +436,47 @@ mod http_tests {
             assert_eq!(response.status().as_u16(), want, "{path} {alias}");
         }
     }
+
+    #[tokio::test]
+    async fn aliases_http_accepts_string_and_array_targets() {
+        let mut state = state().await;
+        let registry = crate::discovery::ModelRegistry::new(vec![std::sync::Arc::new(
+            crate::provider::testutil::MockProvider::with_surface(
+                "openai",
+                vec!["gpt-4o".into(), "gpt-4o-mini".into()],
+                crate::provider::ModelSurface::ChatCompletions,
+            ),
+        )]);
+        registry.refresh().await;
+        state.registry = std::sync::Arc::new(registry);
+        let token = state.token.clone();
+        for (payload, want_targets) in [
+            (
+                json!({"aliases":{"default/fast":"openai/gpt-4o"}}),
+                json!(["openai/gpt-4o"]),
+            ),
+            (
+                json!({"aliases":{"default/fast":["openai/gpt-4o","openai/gpt-4o-mini"]}}),
+                json!(["openai/gpt-4o", "openai/gpt-4o-mini"]),
+            ),
+        ] {
+            let (status, body) = management(state.clone(), token.as_deref(), "PUT", payload).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["aliases"][0]["targets"], want_targets);
+            assert_eq!(
+                body["aliases"][0]["target"],
+                want_targets.as_array().unwrap()[0]
+            );
+            let (status, body) =
+                management(state.clone(), token.as_deref(), "GET", json!({})).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["aliases"][0]["targets"], want_targets);
+            assert_eq!(
+                body["aliases"][0]["target"],
+                want_targets.as_array().unwrap()[0]
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -403,8 +486,8 @@ mod tests {
     use crate::provider::{ModelSurface, Provider, testutil::MockProvider};
     use std::sync::Arc;
 
-    fn mappings(target: &str) -> BTreeMap<String, String> {
-        BTreeMap::from([("default/fast".into(), target.into())])
+    fn mappings(target: &str) -> BTreeMap<String, AliasTargets> {
+        BTreeMap::from([("default/fast".into(), vec![target.into()])])
     }
 
     #[test]
@@ -523,11 +606,11 @@ mod tests {
         let registry = ModelRegistry::new(providers());
         registry.refresh().await;
         let map = BTreeMap::from([
-            ("default/fast".into(), "openai/gpt-4o".into()),
-            ("default/writer".into(), "anthropic/claude".into()),
+            ("default/fast".into(), vec!["openai/gpt-4o".into()]),
+            ("default/writer".into(), vec!["anthropic/claude".into()]),
             (
                 "default/planner".into(),
-                "openai-codex=alice/gpt-sol".into(),
+                vec!["openai-codex=alice/gpt-sol".into()],
             ),
         ]);
         registry.replace_aliases(map).unwrap();
@@ -572,7 +655,10 @@ mod tests {
         ] {
             assert!(
                 registry
-                    .replace_aliases(BTreeMap::from([(name.into(), "openai/gpt-4o".into())]))
+                    .replace_aliases(BTreeMap::from([(
+                        name.into(),
+                        vec!["openai/gpt-4o".into()]
+                    )]))
                     .is_err(),
                 "{name}"
             );
@@ -604,12 +690,12 @@ mod tests {
         assert!(registry.alias_models().is_empty());
         assert_eq!(registry.resolve("default/fast"), None);
         let mut map = mappings("openai/removed");
-        map.insert("default/writer".into(), "anthropic/claude".into());
+        map.insert("default/writer".into(), vec!["anthropic/claude".into()]);
         registry.replace_aliases(map).unwrap();
         assert_eq!(registry.alias_models().len(), 1);
         assert_eq!(
             registry.aliases().snapshot().get("default/fast").unwrap(),
-            "openai/removed"
+            &vec!["openai/removed".to_string()]
         );
     }
 
@@ -618,5 +704,76 @@ mod tests {
         let providers: Vec<Arc<dyn Provider>> =
             vec![Arc::new(MockProvider::new("default", vec![]))];
         assert!(ModelRegistry::with_aliases(providers, AliasStore::memory()).is_err());
+    }
+
+    #[test]
+    fn aliases_load_accepts_legacy_string_and_persists_ordered_lists() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aliases.json");
+        std::fs::write(&path, r#"{"default/fast":"openai/a"}"#).unwrap();
+        let store = AliasStore::load(path.clone()).unwrap();
+        assert_eq!(
+            store.snapshot().get("default/fast"),
+            Some(&vec!["openai/a".to_string()])
+        );
+        store
+            .replace(BTreeMap::from([(
+                "default/fast".to_string(),
+                vec!["openai/a".to_string(), "openai/b".to_string()],
+            )]))
+            .unwrap();
+        assert_eq!(
+            AliasStore::load(path.clone())
+                .unwrap()
+                .snapshot()
+                .get("default/fast"),
+            Some(&vec!["openai/a".to_string(), "openai/b".to_string()])
+        );
+        let disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            disk["default/fast"],
+            serde_json::json!(["openai/a", "openai/b"])
+        );
+    }
+
+    #[tokio::test]
+    async fn aliases_page_exposes_ordered_target_controls() {
+        let html = aliases_page().await.0;
+        for needle in [
+            "Add target",
+            "Move up",
+            "Move down",
+            "data-target-list",
+            "aliases[id] = list",
+        ] {
+            assert!(html.contains(needle), "alias page missing {needle}");
+        }
+        assert!(
+            html.contains("[data-target-list] select"),
+            "save must collect ordered target selects from the target list"
+        );
+    }
+
+    #[test]
+    fn aliases_reject_empty_and_duplicate_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aliases.json");
+        for bad in [
+            r#"{"default/fast":[]}"#,
+            r#"{"default/fast":["openai/a","openai/a"]}"#,
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(AliasStore::load(path.clone()).is_err(), "{bad}");
+        }
+        let store = AliasStore::memory();
+        for bad in [vec![], vec!["openai/a".to_string(), "openai/a".to_string()]] {
+            assert!(
+                store
+                    .replace(BTreeMap::from([("default/fast".to_string(), bad)]))
+                    .is_err()
+            );
+        }
+        assert!(store.snapshot().is_empty());
     }
 }

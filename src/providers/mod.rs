@@ -455,7 +455,7 @@ upstreams:
         // instead of silently wiping it with an empty list.
         let err = providers[0].list_models().await.unwrap_err();
         assert!(
-            matches!(&err, ProviderError::Http { status, body } if *status == 502
+            matches!(&err, ProviderError::Http { status, body, .. } if *status == 502
                 && body["error"]["message"].as_str().unwrap_or_default().contains("/setup")),
             "got {err:?}"
         );

@@ -1,3 +1,4 @@
+pub mod alias_failover;
 pub mod aliases;
 pub mod api;
 pub mod auth;
@@ -18,6 +19,7 @@ pub mod pages;
 mod presence;
 pub mod provider;
 pub mod providers;
+pub mod rate_limit;
 pub mod server;
 pub mod setup;
 mod skill_install;

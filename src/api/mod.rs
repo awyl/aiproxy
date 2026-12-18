@@ -42,7 +42,7 @@ mod tests {
         )]);
         registry.refresh().await;
         registry
-            .replace_aliases([("default/paid".into(), "openrouter=one/paid".into())].into())
+            .replace_aliases([("default/paid".into(), vec!["openrouter=one/paid".into()])].into())
             .unwrap();
         state.registry = Arc::new(registry);
         state
@@ -134,11 +134,23 @@ mod tests {
         let err: Result<ProviderStream, ProviderError> = Err(ProviderError::Http {
             status: 429,
             body: json!({"error": {"message": "rate limited by upstream", "type": "rate_limit_error"}}),
+            reset_at: None,
         });
         let resp = relay_or_error(err, Surface::Openai);
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
         let body: serde_json::Value = serde_json::from_str(&body_of(resp).await).unwrap();
         assert_eq!(body["error"]["message"], "rate limited by upstream");
+    }
+
+    #[tokio::test]
+    async fn saved_error_response_preserves_status_and_body() {
+        let resp = saved_error_response(crate::alias_failover::SavedError {
+            status: 429,
+            body: json!({"error": "saved"}),
+        });
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        let body: serde_json::Value = serde_json::from_str(&body_of(resp).await).unwrap();
+        assert_eq!(body, json!({"error": "saved"}));
     }
 
     #[test]
@@ -283,6 +295,7 @@ pub struct AppState {
     /// Missing entry: no gate. `Some(None)`: deny-all (misconfig).
     pub subscriptions: std::collections::HashMap<String, Option<String>>,
     pub usage: crate::usage::UsageTracker,
+    pub alias_cooldowns: crate::alias_failover::CooldownStore,
     /// Codex OAuth token managers by provider id (openai-codex upstreams);
     /// the /setup page reads and reloads them after a device-code login.
     pub codex_managers:
@@ -329,6 +342,7 @@ pub(crate) mod testutil {
             token: Some("tok".into()),
             subscriptions: Default::default(),
             usage: crate::usage::UsageTracker::new(),
+            alias_cooldowns: Default::default(),
             codex_managers: Default::default(),
             codex_auth_base: String::new(),
             codex_flows: Default::default(),
@@ -407,6 +421,11 @@ pub fn anthropic_error(status: StatusCode, message: impl Into<String>, kind: &st
     (status, axum::Json(body)).into_response()
 }
 
+pub fn saved_error_response(saved: crate::alias_failover::SavedError) -> Response {
+    let status = StatusCode::from_u16(saved.status).unwrap_or(StatusCode::BAD_GATEWAY);
+    (status, axum::Json(saved.body)).into_response()
+}
+
 /// Turn a provider call result into an HTTP response: stream on success,
 /// translate upstream Http/Transport failures to the surface's error shape.
 pub fn relay_or_error(
@@ -415,7 +434,7 @@ pub fn relay_or_error(
 ) -> Response {
     match provider_result {
         Ok(stream) => sse_relay(stream),
-        Err(ProviderError::Http { status, body }) => {
+        Err(ProviderError::Http { status, body, .. }) => {
             let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
             (status, axum::Json(body)).into_response()
         }

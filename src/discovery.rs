@@ -129,15 +129,27 @@ impl ModelRegistry {
         &self.aliases
     }
 
-    pub fn replace_aliases(&self, map: BTreeMap<String, String>) -> std::io::Result<()> {
+    pub fn replace_aliases(
+        &self,
+        map: BTreeMap<String, crate::aliases::AliasTargets>,
+    ) -> std::io::Result<()> {
         self.aliases.replace_checked(map, |old, next| {
             let catalog = self.catalog.read().unwrap();
-            for (id, target) in next {
-                let available = target.split_once('/')
-                    .and_then(|(provider, model)| find_model(&catalog, provider, model))
-                    .is_some_and(|entry| entry.surface != ModelSurface::Unknown);
-                if !available && old.get(id) != Some(target) {
-                    return Err(crate::aliases::invalid(format!("target '{target}' is not an available inference model with a known wire surface")));
+            for (id, targets) in next {
+                // an unchanged mapping keeps any unavailable targets it already had
+                if old.get(id) == Some(targets) {
+                    continue;
+                }
+                let mut surface = None;
+                for target in targets {
+                    let entry = target.split_once('/')
+                        .and_then(|(provider, model)| find_model(&catalog, provider, model))
+                        .filter(|entry| entry.surface != ModelSurface::Unknown)
+                        .ok_or_else(|| crate::aliases::invalid(format!("target '{target}' is not an available inference model with a known wire surface")))?;
+                    if surface.is_some_and(|seen| seen != entry.surface) {
+                        return Err(crate::aliases::invalid(format!("alias '{id}' mixes wire surfaces; every target must share one surface")));
+                    }
+                    surface = Some(entry.surface);
                 }
             }
             Ok(())
@@ -153,13 +165,12 @@ impl ModelRegistry {
         self.aliases
             .snapshot()
             .into_iter()
-            .filter_map(|(id, target)| {
-                let index = models.binary_search_by(|m| m.id.cmp(&target)).ok()?;
-                let target_model = &models[index];
-                if target_model.surface == crate::provider::ModelSurface::Unknown {
-                    return None;
-                }
-                let mut model = target_model.clone();
+            .filter_map(|(id, targets)| {
+                let (index, target) = targets.into_iter().find_map(|target| {
+                    let index = models.binary_search_by(|m| m.id.cmp(&target)).ok()?;
+                    (models[index].surface != ModelSurface::Unknown).then_some((index, target))
+                })?;
+                let mut model = models[index].clone();
                 model.id = id.clone();
                 model.display_name = Some(id);
                 Some((model, target))
@@ -347,28 +358,37 @@ impl ModelRegistry {
         self.providers.iter().map(|p| p.id())
     }
 
-    /// Split "{prefix}/{model}" if the prefix names a known provider.
-    pub fn resolve(&self, prefixed: &str) -> Option<(String, String)> {
-        let alias_target = if prefixed.starts_with("default/") {
-            Some(self.aliases.target(prefixed)?)
-        } else {
-            None
+    /// Every usable `(provider, model)` for the request, in alias order; direct
+    /// IDs yield one candidate. Unavailable alias targets are skipped.
+    pub fn resolve_candidates(&self, requested: &str) -> Option<Vec<(String, String)>> {
+        let Some(targets) = requested
+            .strip_prefix("default/")
+            .map(|_| self.aliases.targets(requested))
+        else {
+            let (pid, model) = requested.split_once('/')?;
+            return self
+                .prefixes()
+                .any(|id| id == pid)
+                .then(|| vec![(pid.to_string(), model.to_string())]);
         };
-        let (pid, model) = alias_target
-            .as_deref()
-            .unwrap_or(prefixed)
-            .split_once('/')?;
-        if alias_target.is_some()
-            && !find_model(&self.catalog.read().unwrap(), pid, model)
-                .is_some_and(|entry| entry.surface != ModelSurface::Unknown)
-        {
-            return None;
-        }
-        if self.prefixes().any(|id| id == pid) {
-            Some((pid.to_string(), model.to_string()))
-        } else {
-            None
-        }
+        let catalog = self.catalog.read().unwrap();
+        let candidates: Vec<_> = targets?
+            .into_iter()
+            .filter_map(|target| {
+                let (pid, model) = target.split_once('/')?;
+                let available = find_model(&catalog, pid, model)
+                    .is_some_and(|entry| entry.surface != ModelSurface::Unknown)
+                    && self.prefixes().any(|id| id == pid);
+                available.then(|| (pid.to_string(), model.to_string()))
+            })
+            .collect();
+        (!candidates.is_empty()).then_some(candidates)
+    }
+
+    /// Split "{prefix}/{model}" if the prefix names a known provider; for an
+    /// alias, the first available candidate.
+    pub fn resolve(&self, prefixed: &str) -> Option<(String, String)> {
+        self.resolve_candidates(prefixed)?.into_iter().next()
     }
 }
 
@@ -446,7 +466,7 @@ mod tests {
             ],
         );
         registry
-            .replace_aliases([("default/nested".into(), "test/vendor/model".into())].into())
+            .replace_aliases([("default/nested".into(), vec!["test/vendor/model".into()])].into())
             .unwrap();
         assert_eq!(
             registry.resolve("default/nested"),
@@ -455,7 +475,11 @@ mod tests {
         assert!(
             registry
                 .replace_aliases(
-                    [("default/duplicate".into(), "test/vendor/duplicate".into())].into()
+                    [(
+                        "default/duplicate".into(),
+                        vec!["test/vendor/duplicate".into()]
+                    )]
+                    .into()
                 )
                 .is_err()
         );
@@ -613,5 +637,104 @@ mod tests {
             reg.prefixes().collect::<Vec<_>>(),
             vec!["openai", "anthropic"]
         ); // insertion order
+    }
+
+    #[tokio::test]
+    async fn alias_candidates_keep_order_and_skip_unavailable_targets() {
+        let store = crate::aliases::AliasStore::memory();
+        store
+            .replace(BTreeMap::from([(
+                "default/fast".to_string(),
+                vec![
+                    "openai/gpt-4o".to_string(),
+                    "missing/model".to_string(),
+                    "openai/gpt-4o-2".to_string(),
+                ],
+            )]))
+            .unwrap();
+        let registry = ModelRegistry::with_aliases(
+            vec![
+                Arc::new(MockProvider::with_surface(
+                    "openai",
+                    vec!["gpt-4o".into(), "gpt-4o-2".into()],
+                    ModelSurface::ChatCompletions,
+                )),
+                Arc::new(MockProvider::with_surface(
+                    "anthropic",
+                    vec!["claude-sonnet-4".into()],
+                    ModelSurface::Messages,
+                )),
+            ],
+            store,
+        )
+        .unwrap();
+        registry.refresh().await;
+        assert_eq!(
+            registry.resolve_candidates("default/fast"),
+            Some(vec![
+                ("openai".into(), "gpt-4o".into()),
+                ("openai".into(), "gpt-4o-2".into()),
+            ])
+        );
+        // mixed surfaces are rejected without changing the active mapping
+        assert!(
+            registry
+                .replace_aliases(BTreeMap::from([(
+                    "default/fast".to_string(),
+                    vec![
+                        "openai/gpt-4o".to_string(),
+                        "anthropic/claude-sonnet-4".to_string()
+                    ],
+                )]))
+                .is_err()
+        );
+        assert_eq!(
+            registry.aliases().snapshot().get("default/fast"),
+            Some(&vec![
+                "openai/gpt-4o".to_string(),
+                "missing/model".to_string(),
+                "openai/gpt-4o-2".to_string(),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn alias_resolution_uses_first_available_candidate() {
+        let store = crate::aliases::AliasStore::memory();
+        store
+            .replace(BTreeMap::from([(
+                "default/fast".to_string(),
+                vec![
+                    "missing/model".to_string(),
+                    "openai/gpt-4o".to_string(),
+                    "openai/gpt-4o-2".to_string(),
+                ],
+            )]))
+            .unwrap();
+        let registry = ModelRegistry::with_aliases(
+            vec![Arc::new(MockProvider::with_surface(
+                "openai",
+                vec!["gpt-4o".into(), "gpt-4o-2".into()],
+                ModelSurface::ChatCompletions,
+            ))],
+            store,
+        )
+        .unwrap();
+        registry.refresh().await;
+        assert_eq!(
+            registry.resolve("default/fast"),
+            Some(("openai".into(), "gpt-4o".into()))
+        );
+        assert_eq!(
+            registry.resolve_candidates("default/fast"),
+            Some(vec![
+                ("openai".into(), "gpt-4o".into()),
+                ("openai".into(), "gpt-4o-2".into()),
+            ])
+        );
+        let models = registry.alias_models();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].0.surface, ModelSurface::ChatCompletions);
+        assert_eq!(models[0].1, "openai/gpt-4o");
     }
 }

@@ -275,6 +275,7 @@ mod tests {
             token: None,
             subscriptions: Default::default(),
             usage: crate::usage::UsageTracker::new(),
+            alias_cooldowns: Default::default(),
             codex_managers: Arc::new(Default::default()),
             codex_auth_base: "http://127.0.0.1:1".into(),
             codex_flows: Default::default(),

@@ -25,6 +25,7 @@ fn responses_only() -> ProviderError {
             "message": "openai-codex upstream serves the Responses surface only — POST /v1/responses",
             "type": "invalid_request_error"
         }}),
+        reset_at: None,
     }
 }
 
@@ -131,6 +132,7 @@ impl OpenAiCodexProvider {
             return Err(ProviderError::Http {
                 status: status.as_u16(),
                 body: parsed,
+                reset_at: None,
             });
         }
         let catalog = codex_oauth::parse_models_catalog(&body).map_err(codex_err)?;
@@ -194,12 +196,24 @@ impl OpenAiCodexProvider {
     async fn relay(resp: reqwest::Response) -> Result<ProviderStream, ProviderError> {
         let status = resp.status();
         if !status.is_success() {
+            let headers = resp.headers().clone();
             let text = resp.text().await.unwrap_or_default();
             let body: Value = serde_json::from_str(&text)
                 .unwrap_or_else(|_| json!({"error": {"message": text, "type": "upstream_error"}}));
+            let reset_at = if status.as_u16() == 429 {
+                crate::rate_limit::reset_at_from_http(
+                    crate::config::UpstreamKind::OpenAiCodex,
+                    &headers,
+                    &body,
+                    crate::rate_limit::now_unix(),
+                )
+            } else {
+                None
+            };
             return Err(ProviderError::Http {
                 status: status.as_u16(),
                 body,
+                reset_at,
             });
         }
         let stream = resp.bytes_stream().map(|chunk| match chunk {
@@ -306,14 +320,20 @@ fn codex_err(err: CodexError) -> ProviderError {
                 "message": err.to_string(),
                 "type": "upstream_error"
             }}),
+            reset_at: None,
         },
-        CodexError::Http { status, body } => ProviderError::Http { status, body },
+        CodexError::Http { status, body } => ProviderError::Http {
+            status,
+            body,
+            reset_at: None,
+        },
         CodexError::InvalidJson(message) => ProviderError::Http {
             status: 400,
             body: json!({"error": {
                 "message": message,
                 "type": "invalid_request_error"
             }}),
+            reset_at: None,
         },
         other => ProviderError::Transport(other.to_string()),
     }
@@ -871,7 +891,7 @@ mod tests {
         );
         let err = expect_err(provider.responses(response_body(None), &ctx()).await);
         match err {
-            ProviderError::Http { status, body } => {
+            ProviderError::Http { status, body, .. } => {
                 assert_eq!(status, 502);
                 assert!(
                     body["error"]["message"]
@@ -899,7 +919,7 @@ mod tests {
         let fx = fixture(&token_base, &base, "at_1").await;
         let err = expect_err(fx.provider.responses(response_body(None), &ctx()).await);
         match err {
-            ProviderError::Http { status, body } => {
+            ProviderError::Http { status, body, .. } => {
                 assert_eq!(status, 429);
                 assert_eq!(body["error"]["message"], "nope");
             }
@@ -947,7 +967,7 @@ mod tests {
             expect_err(fx.provider.messages(response_body(None), &ctx()).await),
         ] {
             match err {
-                ProviderError::Http { status, body } => {
+                ProviderError::Http { status, body, .. } => {
                     assert_eq!(status, 400);
                     assert!(
                         body["error"]["message"]

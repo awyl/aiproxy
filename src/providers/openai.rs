@@ -129,6 +129,7 @@ impl Provider for OpenAiProvider {
             return Err(ProviderError::Http {
                 status: status.as_u16(),
                 body,
+                reset_at: None,
             });
         }
         let previews = if matches!(self.kind, crate::config::UpstreamKind::Nvidia)
@@ -189,13 +190,25 @@ impl Provider for OpenAiProvider {
             .map_err(|e| ProviderError::Transport(format!("upstream {}: {e}", ctx.model)))?;
         let status = resp.status();
         if !status.is_success() {
+            let headers = resp.headers().clone();
             let body: Value = resp
                 .json()
                 .await
                 .unwrap_or_else(|_| json!({"error": {"message": "upstream error"}}));
+            let reset_at = if status.as_u16() == 429 {
+                crate::rate_limit::reset_at_from_http(
+                    self.kind,
+                    &headers,
+                    &body,
+                    crate::rate_limit::now_unix(),
+                )
+            } else {
+                None
+            };
             return Err(ProviderError::Http {
                 status: status.as_u16(),
                 body,
+                reset_at,
             });
         }
         // Extract rate-limit headers before consuming the response
@@ -331,9 +344,57 @@ mod tests {
             Ok(_) => panic!("expected upstream error"),
         };
         match err {
-            ProviderError::Http { status, body } => {
+            ProviderError::Http { status, body, .. } => {
                 assert_eq!(status, 500);
                 assert_eq!(body["error"]["message"], "upstream boom");
+            }
+            other => panic!("expected Http, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_completions_429_records_reset_at_and_keeps_body() {
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(|| async {
+                (
+                    axum::http::StatusCode::TOO_MANY_REQUESTS,
+                    [(axum::http::header::RETRY_AFTER, "7")],
+                    axum::Json(
+                        json!({"error": {"message": "slow down", "type": "rate_limit_error"}}),
+                    ),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let p = provider(&format!("http://{addr}"), None);
+        let err = match p
+            .chat_completions(
+                jb(json!({"model": "gpt-4o"})),
+                &RequestContext {
+                    model: "gpt-4o".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+        {
+            Err(e) => e,
+            Ok(_) => panic!("expected 429"),
+        };
+        match err {
+            ProviderError::Http {
+                status,
+                body,
+                reset_at,
+            } => {
+                assert_eq!(status, 429);
+                assert_eq!(
+                    body,
+                    json!({"error": {"message": "slow down", "type": "rate_limit_error"}})
+                );
+                assert!(reset_at.is_some(), "reset_at={reset_at:?}");
             }
             other => panic!("expected Http, got {other:?}"),
         }

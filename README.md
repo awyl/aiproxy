@@ -170,18 +170,26 @@ a browser session.
 ### Model aliases
 
 Open **/aliases** to create stable names such as `default/fast`, `default/free`,
-and `default/planner`. Choose real models from the catalog, then **Save aliases**.
-In pi they appear as `aiproxy/default/fast`, etc. No example mappings are installed
-automatically; targets must actually exist in your discovered catalog.
+and `default/planner`. Choose one or more real models from the catalog in failover
+order, then **Save aliases**. In pi they appear as `aiproxy/default/fast`, etc. No
+example mappings are installed automatically; targets must actually exist in your
+discovered catalog.
 
-- `GET /api/aliases` returns `{aliases: [{id, target, surface, available}], state_path}`.
-- `PUT /api/aliases` accepts a full replacement map:
-  `{"aliases":{"default/fast":"opencode-go/<real-model>"}}`.
-  Send `Content-Type: application/json` and `Authorization: Bearer <global-token>`
-  for API calls outside the dashboard. An empty map deletes all aliases.
+- `GET /api/aliases` returns
+  `{aliases: [{id, target, targets, surface, available}], state_path}`; `target` is
+  the first saved target.
+- `PUT /api/aliases` accepts a full replacement map with ordered target arrays:
+  `{"aliases":{"default/fast":["opencode-go/<real-model>","openai/<backup-model>"]}}`.
+  Legacy single-string values such as
+  `{"aliases":{"default/fast":"opencode-go/<real-model>"}}` are still accepted and
+  saved as one-target arrays. Send `Content-Type: application/json` and
+  `Authorization: Bearer <global-token>` for API calls outside the dashboard. An
+  empty map deletes all aliases.
 - Names use `default/<name>`, with ASCII letters, digits, dot, underscore, or
   hyphen; no empty, `.`, or `..` names. Targets must be actual cataloged inference
-  models with a known surface. Alias chains and embedding targets are rejected.
+  models with a known surface. Every target in one alias must share the same wire
+  surface; mixed surfaces, duplicate targets, alias chains and embedding targets
+  are rejected.
 - Saves take effect on new proxy requests immediately. Mappings persist in
   **aiproxy-aliases.json**: `AIPROXY_RUNTIME_DIR` → existing `/runtime` → the config
   file's directory. Mount that directory durably in containers. The editor/API
@@ -192,8 +200,18 @@ automatically; targets must actually exist in your discovered catalog.
 
 Aliases only change model resolution. Existing provider auth, subscription gates,
 wire checks, request handling and response handling remain in place.
-`/v1/models` advertises each available alias's `target` and inherited `surface`.
-Clients must still use that surface; aliases do not translate protocols.
+`/v1/models` advertises each available alias's first available `target` and
+inherited `surface`. Clients must still use that surface; aliases do not translate
+protocols.
+
+Targets are tried in order. An HTTP 429 before a response or stream starts cools
+the resolved `provider/model` target until its reset time: 429 headers, then the
+429 provider body, then the existing usage snapshot, and otherwise 60 seconds from
+receipt. Cooldowns live in memory keyed by resolved target, so restarts clear them.
+Non-429 errors and mid-stream failures never retry. The next non-cooling target is
+tried; if all targets are cooling, the gateway returns the original 429 status and
+body saved for the earliest reset (alias order breaks ties) without calling any
+upstream.
 
 **Pi refreshes the catalog automatically every 60 seconds.** Changed aliases and
 model capabilities apply while idle; changes found during an agent run wait until

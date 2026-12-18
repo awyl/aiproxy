@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- Ordered model alias targets with HTTP 429 failover before a response starts. Each cooled target recovers at its reset time (60-second fallback), all-cooling requests return the saved 429 body for the earliest reset, and legacy single-string aliases remain accepted.
+
 ### Removed
 - Embedded Work Board, its dashboard and MCP endpoints, and Pi's `/work` command. Remove the old `work_board` config and any Pi `workBoardApiKey` setting. Existing `board.json` files and saved Pi chats are not deleted. `/connected` is unchanged.
 

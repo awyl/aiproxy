@@ -10,7 +10,7 @@ const catalog = { providers: [{ id: "openai", models: [{ id: "m", surface: "chat
 async function settle() { await new Promise(r => setTimeout(r, 15)); }
 
 async function page(aliases = original, failSave = false) {
-  let saved: Record<string, string> | undefined;
+  let saved: Record<string, string[]> | undefined;
   let lastAuthorization: string | undefined;
   const dom = new JSDOM(PAGE, {
     runScripts: "dangerously", url: "http://proxy/aliases",
@@ -21,7 +21,7 @@ async function page(aliases = original, failSave = false) {
         if (init?.method === "PUT") {
           saved = JSON.parse(String(init.body)).aliases;
           if (failSave) return new Response(JSON.stringify({error:{message:"disk full"}}), { status: 500 });
-          aliases = Object.entries(saved!).map(([id,target]) => ({ id, target, available: true, surface: "chat" }));
+          aliases = Object.entries(saved!).map(([id, targets]) => ({ id, targets, target: targets[0], available: true, surface: "chat" }));
         }
         return new Response(JSON.stringify({ aliases, state_path: "/runtime/aiproxy-aliases.json" }));
       }) as typeof w.fetch;
@@ -52,10 +52,10 @@ describe("alias editor", () => {
     (rows[1].querySelector("input") as HTMLInputElement).value = "planner";
     (rows[1].querySelector("select") as HTMLSelectElement).value = "openai/m";
     await p.click("save");
-    expect(p.saved()).toEqual({ "default/fast":"openai/new", "default/planner":"openai/m" });
+    expect(p.saved()).toEqual({ "default/fast":["openai/new"], "default/planner":["openai/m"] });
     (p.doc.querySelector('button[data-delete]') as HTMLButtonElement).click();
     await p.click("save");
-    expect(p.saved()).toEqual({ "default/planner":"openai/m" });
+    expect(p.saved()).toEqual({ "default/planner":["openai/m"] });
     p.dom.window.close();
   });
 
@@ -88,7 +88,7 @@ describe("alias editor", () => {
     const p = await page();
     expect(p.doc.querySelector('input[type="password"]')).toBeNull();
     await p.click("save");
-    expect(p.saved()).toEqual({"default/fast":"openai/m"});
+    expect(p.saved()).toEqual({"default/fast":["openai/m"]});
     expect(p.authorization()).toBeUndefined();
     expect(p.dom.window.localStorage.length).toBe(0);
     expect(p.dom.window.sessionStorage.length).toBe(0);

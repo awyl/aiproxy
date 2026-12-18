@@ -106,7 +106,11 @@ impl RequestContext {
 
 #[derive(Debug)]
 pub enum ProviderError {
-    Http { status: u16, body: Value },
+    Http {
+        status: u16,
+        body: Value,
+        reset_at: Option<u64>,
+    },
     Transport(String),
 }
 
@@ -114,6 +118,13 @@ impl ProviderError {
     pub fn status(&self) -> Option<u16> {
         match self {
             ProviderError::Http { status, .. } => Some(*status),
+            ProviderError::Transport(_) => None,
+        }
+    }
+
+    pub fn reset_at(&self) -> Option<u64> {
+        match self {
+            ProviderError::Http { reset_at, .. } => *reset_at,
             ProviderError::Transport(_) => None,
         }
     }
@@ -181,6 +192,125 @@ pub trait Provider: Send + Sync + 'static {
 pub mod testutil {
     use super::*;
     use futures::stream;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    enum ScriptedAction {
+        Ok,
+        Error(ProviderError),
+        StreamError(ProviderError),
+    }
+
+    #[derive(Clone)]
+    pub struct ScriptedProvider {
+        id: String,
+        models: Vec<String>,
+        surface: ModelSurface,
+        free_only: Option<bool>,
+        queue: Arc<Mutex<VecDeque<ScriptedAction>>>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl ScriptedProvider {
+        pub fn new(id: &str, models: Vec<String>, surface: ModelSurface) -> Self {
+            Self {
+                id: id.to_string(),
+                models,
+                surface,
+                free_only: None,
+                queue: Arc::new(Mutex::new(VecDeque::new())),
+                calls: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+        pub fn with_free_only(mut self, default: bool) -> Self {
+            self.free_only = Some(default);
+            self
+        }
+        pub fn push_error(&self, error: ProviderError) -> &Self {
+            self.queue
+                .lock()
+                .unwrap()
+                .push_back(ScriptedAction::Error(error));
+            self
+        }
+        pub fn push_stream_error(&self, error: ProviderError) -> &Self {
+            self.queue
+                .lock()
+                .unwrap()
+                .push_back(ScriptedAction::StreamError(error));
+            self
+        }
+        pub fn push_ok(&self) -> &Self {
+            self.queue.lock().unwrap().push_back(ScriptedAction::Ok);
+            self
+        }
+        pub fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+        fn next_outcome(&self) -> Result<ProviderStream, ProviderError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            match self.queue.lock().unwrap().pop_front() {
+                Some(ScriptedAction::Ok) => Ok(ok_stream()),
+                Some(ScriptedAction::Error(error)) => Err(error),
+                Some(ScriptedAction::StreamError(error)) => Ok(Box::new(stream::iter(vec![
+                    Ok(Event(Bytes::from_static(b"data: {\"partial\":true}\n\n"))),
+                    Err(error),
+                ]))),
+                None => Err(ProviderError::Transport(format!(
+                    "scripted provider '{}' has no scripted outcome",
+                    self.id
+                ))),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for ScriptedProvider {
+        fn id(&self) -> &str {
+            &self.id
+        }
+        fn free_only_default(&self) -> Option<bool> {
+            self.free_only
+        }
+        fn surface_of(&self, _model: &str) -> ModelSurface {
+            self.surface
+        }
+        async fn list_models(&self) -> Result<Vec<Model>, ProviderError> {
+            Ok(self
+                .models
+                .iter()
+                .map(|m| Model {
+                    id: m.clone(),
+                    display_name: None,
+                    created_at: None,
+                    free: false,
+                    surface: self.surface,
+                })
+                .collect())
+        }
+        async fn chat_completions(
+            &self,
+            _req: Bytes,
+            _ctx: &RequestContext,
+        ) -> Result<ProviderStream, ProviderError> {
+            self.next_outcome()
+        }
+        async fn messages(
+            &self,
+            _req: Bytes,
+            _ctx: &RequestContext,
+        ) -> Result<ProviderStream, ProviderError> {
+            self.next_outcome()
+        }
+        async fn responses(
+            &self,
+            _req: Bytes,
+            _ctx: &RequestContext,
+        ) -> Result<ProviderStream, ProviderError> {
+            self.next_outcome()
+        }
+    }
 
     pub struct MockProvider {
         id: String,
@@ -332,8 +462,10 @@ mod tests {
         let e = ProviderError::Http {
             status: 502,
             body: serde_json::json!({"x": 1}),
+            reset_at: None,
         };
         assert_eq!(e.status(), Some(502));
+        assert_eq!(e.reset_at(), None);
         let t = ProviderError::Transport("boom".into());
         assert_eq!(t.status(), None);
     }

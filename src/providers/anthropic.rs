@@ -132,6 +132,7 @@ impl Provider for AnthropicProvider {
             return Err(ProviderError::Http {
                 status: status.as_u16(),
                 body,
+                reset_at: None,
             });
         }
         Ok(body["data"]
@@ -168,12 +169,24 @@ impl Provider for AnthropicProvider {
             .map_err(|e| ProviderError::Transport(format!("upstream {}: {e}", ctx.model)))?;
         let status = resp.status();
         if !status.is_success() {
+            let headers = resp.headers().clone();
             let body: Value = resp.json().await.unwrap_or_else(
                 |_| json!({"type": "error", "error": {"message": "upstream error"}}),
             );
+            let reset_at = if status.as_u16() == 429 {
+                crate::rate_limit::reset_at_from_http(
+                    crate::config::UpstreamKind::Anthropic,
+                    &headers,
+                    &body,
+                    crate::rate_limit::now_unix(),
+                )
+            } else {
+                None
+            };
             return Err(ProviderError::Http {
                 status: status.as_u16(),
                 body,
+                reset_at,
             });
         }
         // Extract rate-limit headers before consuming the response

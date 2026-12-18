@@ -19,6 +19,9 @@ table { width: 100%; border-collapse: collapse; }
 th, td { padding: .5rem; text-align: left; vertical-align: top; }
 td input { width: 10rem; }
 td select { width: 100%; min-width: 15rem; }
+.target-list { display: grid; gap: .35rem; }
+.target-item { display: flex; gap: .35rem; align-items: center; }
+.target-item button { padding: .35rem .5rem; }
 #status { white-space: pre-wrap; }
 #status.error { color: #b91c1c; }
 #path { overflow-wrap: anywhere; color: #64748b; }
@@ -26,12 +29,12 @@ td select { width: 100%; min-width: 15rem; }
 </head>
 <body>
 <h1>Model aliases</h1>
-<p>Stable names such as <code>aiproxy/default/fast</code>, mapped to real provider models. Only the model ID changes; the agent must use the target's wire protocol.</p>
+<p>Stable names such as <code>aiproxy/default/fast</code>, mapped to real provider models. Only the model ID changes; every target must use the same wire protocol and the agent must use it. Targets are tried in order: if one answers HTTP 429 before streaming starts, it cools down until its reset time (or 60 seconds when no reset is given) and the next target takes over. Cooldowns are in memory and clear on restart. If all targets are cooling, the saved 429 body for the earliest reset is returned.</p>
 <div class="controls">
 <button id="load" type="button">Load aliases</button>
 </div>
 <div class="table-scroll">
-<table><thead><tr><th>Alias: default/</th><th>Target model / wire surface</th><th>Action</th></tr></thead><tbody id="rows"></tbody></table>
+<table><thead><tr><th>Alias: default/</th><th>Targets (failover order)</th><th>Action</th></tr></thead><tbody id="rows"></tbody></table>
 </div>
 <div class="controls">
 <button id="add" type="button" disabled>Add alias</button>
@@ -67,6 +70,46 @@ td select { width: 100%; min-width: 15rem; }
     if (!response.ok) throw new Error(body.error?.message || 'HTTP ' + response.status);
     return body;
   }
+  function targetItem(list, value) {
+    const item = document.createElement('div');
+    item.className = 'target-item';
+    const select = document.createElement('select');
+    select.setAttribute('aria-label', 'Target model');
+    const empty = document.createElement('option');
+    empty.value = '';
+    empty.textContent = 'Choose a target...';
+    select.append(empty);
+    const options = targets.slice();
+    if (value && !options.some(t => t.id === value)) {
+      options.unshift({ id: value, surface: 'unavailable' });
+    }
+    for (const target of options) {
+      const option = document.createElement('option');
+      option.value = target.id;
+      option.textContent = target.id + ' — ' + target.surface;
+      select.append(option);
+    }
+    select.value = value || '';
+    const up = document.createElement('button');
+    up.type = 'button';
+    up.textContent = 'Move up';
+    up.addEventListener('click', () => {
+      if (item.previousElementSibling) list.insertBefore(item, item.previousElementSibling);
+    });
+    const down = document.createElement('button');
+    down.type = 'button';
+    down.textContent = 'Move down';
+    down.addEventListener('click', () => {
+      if (item.nextElementSibling) list.insertBefore(item.nextElementSibling, item);
+    });
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.dataset.removeTarget = '';
+    remove.textContent = 'Remove';
+    remove.addEventListener('click', () => item.remove());
+    item.append(select, up, down, remove);
+    return item;
+  }
   function row(alias = {}) {
     const tr = document.createElement('tr');
     tr.dataset.alias = '';
@@ -77,20 +120,15 @@ td select { width: 100%; min-width: 15rem; }
     name.value = (alias.id || '').replace(/^default\//, '');
     nameCell.append(name);
     const targetCell = document.createElement('td');
-    const select = document.createElement('select');
-    select.setAttribute('aria-label', 'Target model');
-    const options = targets.slice();
-    if (alias.target && !options.some(t => t.id === alias.target)) {
-      options.unshift({ id: alias.target, surface: 'unavailable' });
-    }
-    for (const target of options) {
-      const option = document.createElement('option');
-      option.value = target.id;
-      option.textContent = target.id + ' — ' + target.surface;
-      select.append(option);
-    }
-    if (alias.target) select.value = alias.target;
-    targetCell.append(select);
+    const list = document.createElement('div');
+    list.dataset.targetList = '';
+    list.className = 'target-list';
+    for (const value of alias.targets || [alias.target]) list.append(targetItem(list, value));
+    const addTarget = document.createElement('button');
+    addTarget.type = 'button';
+    addTarget.textContent = 'Add target';
+    addTarget.addEventListener('click', () => list.append(targetItem(list, '')));
+    targetCell.append(list, addTarget);
     const actionCell = document.createElement('td');
     const remove = document.createElement('button');
     remove.type = 'button';
@@ -129,9 +167,9 @@ td select { width: 100%; min-width: 15rem; }
         if (!/^[A-Za-z0-9._-]+$/.test(name) || name === '.' || name === '..') throw new Error('Enter an alias name using letters, digits, dot, underscore or hyphen.');
         const id = 'default/' + name;
         if (Object.hasOwn(aliases, id)) throw new Error('Duplicate alias: ' + id);
-        const target = tr.querySelector('select').value;
-        if (!target) throw new Error('Choose a target model for ' + id);
-        aliases[id] = target;
+        const list = [...tr.querySelectorAll('[data-target-list] select')].map(select => select.value);
+        if (!list.length || list.some(value => !value)) throw new Error('Choose a target model for ' + id);
+        aliases[id] = list;
       }
       const data = await request('/api/aliases', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ aliases }) });
       render(data);
