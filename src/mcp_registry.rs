@@ -1,4 +1,5 @@
 use crate::config::{McpConfig, McpServerConfig};
+use crate::mcp_per_agent::ActionError;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -426,7 +427,7 @@ impl Lease {
     ) -> Result<T, rmcp::ErrorData>
     where
         F: FnOnce(rmcp::Peer<rmcp::RoleClient>) -> Fut,
-        Fut: std::future::Future<Output = Result<T, rmcp::ErrorData>> + Send,
+        Fut: std::future::Future<Output = Result<T, ActionError>> + Send,
     {
         let peer = {
             let mut slot = self.entry.backend.lock().await;
@@ -454,13 +455,13 @@ impl Lease {
                 .map(|backend| backend.client.peer().clone())
                 .ok_or_else(|| rmcp::ErrorData::internal_error("No live MCP connection", None))?
         };
-        action(peer).await
+        action(peer).await.map_err(|failure| failure.error)
     }
 
     async fn run<T, F, Fut>(&self, allow_connect: bool, action: F) -> Result<T, rmcp::ErrorData>
     where
         F: FnOnce(rmcp::Peer<rmcp::RoleClient>) -> Fut,
-        Fut: std::future::Future<Output = Result<T, rmcp::ErrorData>> + Send,
+        Fut: std::future::Future<Output = Result<T, ActionError>> + Send,
     {
         let mut active = self.entry.generation.subscribe();
         let result = tokio::select! {
@@ -547,9 +548,7 @@ impl Lease {
                     .map_err(|_| {
                         rmcp::ErrorData::internal_error("MCP metadata revalidation timed out", None)
                     })?
-                    .map_err(|_| {
-                        rmcp::ErrorData::internal_error("MCP metadata revalidation failed", None)
-                    })?;
+                    .map_err(|e| ActionError::service(e, "MCP metadata revalidation failed"))?;
                 Ok(peer.peer_info().and_then(|info| info.instructions.clone()))
             })
             .await
@@ -566,7 +565,7 @@ impl Lease {
             tokio::time::timeout(std::time::Duration::from_secs(10), peer.list_tools(None))
                 .await
                 .map_err(|_| rmcp::ErrorData::internal_error("MCP tool discovery timed out", None))?
-                .map_err(|_| rmcp::ErrorData::internal_error("MCP tool discovery failed", None))
+                .map_err(|e| ActionError::service(e, "MCP tool discovery failed"))
         })
         .await
     }
@@ -578,7 +577,7 @@ impl Lease {
         self.run(true, |peer| async move {
             peer.call_tool(request)
                 .await
-                .map_err(|_| rmcp::ErrorData::internal_error("MCP tool call failed", None))
+                .map_err(|e| ActionError::service(e, "MCP tool call failed"))
         })
         .await
     }

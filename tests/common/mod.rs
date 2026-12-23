@@ -352,6 +352,14 @@ async fn post_mcp(
                     notified.await;
                 }
             }
+            if tool == "refused" {
+                return Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id.unwrap_or(Value::Null),
+                    "error": { "code": -32602, "message": "refused by the server" }
+                }))
+                .into_response();
+            }
             let input = body
                 .get("params")
                 .and_then(|params| params.get("arguments"))

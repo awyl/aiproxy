@@ -26,6 +26,32 @@ fn digest(token: &str) -> TokenKey {
     Sha256::digest(token.as_bytes()).into()
 }
 
+/// Why an action on an upstream peer failed.
+pub(crate) struct ActionError {
+    pub(crate) error: ErrorData,
+    /// The server answered with a JSON-RPC error, so its session is still good.
+    refused: bool,
+}
+
+impl ActionError {
+    /// The upstream error text stays private; callers see only `message`.
+    pub(crate) fn service(error: rmcp::ServiceError, message: &'static str) -> Self {
+        Self {
+            error: ErrorData::internal_error(message, None),
+            refused: matches!(error, rmcp::ServiceError::McpError(_)),
+        }
+    }
+}
+
+impl From<ErrorData> for ActionError {
+    fn from(error: ErrorData) -> Self {
+        Self {
+            error,
+            refused: false,
+        }
+    }
+}
+
 /// Bound per-agent lease credential. Never formatted or logged.
 #[derive(Clone)]
 pub(crate) struct PerAgentLease {
@@ -250,7 +276,7 @@ impl Pool {
     ) -> Result<T, ErrorData>
     where
         F: FnOnce(rmcp::Peer<RoleClient>) -> Fut,
-        Fut: Future<Output = Result<T, ErrorData>> + Send,
+        Fut: Future<Output = Result<T, ActionError>> + Send,
     {
         let guard = self.acquire(key).await?;
         let slot = &guard.0;
@@ -310,12 +336,12 @@ impl Pool {
         };
         let result = action(peer).await;
         slot.touch();
-        if result.is_err() {
+        if result.as_ref().is_err_and(|failure| !failure.refused) {
             // Discard only this credential's slot; never replay the action.
             self.remove_and_close(&key, slot).await;
         }
         drop(guard);
-        result
+        result.map_err(|failure| failure.error)
     }
 }
 

@@ -523,6 +523,48 @@ async fn per_agent_backend_concurrent_first_use_initializes_once() {
 }
 
 #[tokio::test]
+async fn per_agent_backend_keeps_session_after_server_refuses_call() {
+    let workboard = FakeBackend::start("Workboard instructions.").await;
+    workboard.allow("synthetic-a");
+    let gateway = start_gateway(per_agent_gateway_cfg(&per_agent_yaml(
+        "workboard",
+        &workboard.url,
+    )))
+    .await;
+    let client = reqwest::Client::new();
+    let headers = gateway_headers("workboard", "x-mcp-upstream-token-workboard", "synthetic-a");
+
+    let refused = post_rpc(
+        &client,
+        &gateway.url,
+        &headers,
+        rpc_call("workboard__refused", ""),
+    )
+    .await;
+    assert!(refused.get("error").is_some(), "{refused}");
+    let next = post_rpc(
+        &client,
+        &gateway.url,
+        &headers,
+        rpc_call("workboard__echo", "after-refusal"),
+    )
+    .await;
+    assert!(
+        next.to_string().contains("fake:echo:after-refusal"),
+        "{next}"
+    );
+
+    let calls: Vec<_> = workboard
+        .requests()
+        .into_iter()
+        .filter(|record| record.method == "tools/call")
+        .collect();
+    assert_eq!(calls.len(), 2, "refused call was replayed: {calls:?}");
+    assert_eq!(calls[0].session, calls[1].session);
+    assert_eq!(workboard.init_count("synthetic-a"), 1);
+}
+
+#[tokio::test]
 async fn per_agent_backend_revocation_expiry_and_replacement_token() {
     let workboard = FakeBackend::start("Workboard instructions.").await;
     workboard.allow("synthetic-revoke-a");
