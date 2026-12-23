@@ -53,7 +53,7 @@ Provider IDs follow a scheme:
 DOCKER_USER=yourhubuser ./docker-push.sh
 
 # Run
-docker run -d \
+docker run -d --init \
   -v ./aiproxy.yaml:/etc/aiproxy/aiproxy.yaml:ro \
   -v aiproxy-runtime:/runtime \
   -v aiproxy-models:/models \
@@ -62,6 +62,8 @@ docker run -d \
   -p 8080:8080 \
   yourhubuser/aiproxy:latest
 ```
+
+`--init` gives the container a PID 1 that reaps orphaned processes (npx/uv helpers) instead of leaving zombies.
 
 `/runtime` is where OAuth logins live (`openai-codex-oauth-{name}.json`). Mount it, or
 mount the config *directory* instead of the single file: mounting only
