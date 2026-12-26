@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Ordered model alias targets with HTTP 429 failover before a response starts. Each cooled target recovers at its reset time (60-second fallback), all-cooling requests return the saved 429 body for the earliest reset, and legacy single-string aliases remain accepted. Successful model responses include `X-Aiproxy-Target` with the provider/model target that served the request.
 
 ### Fixed
+- Model requests up to 64 MiB are accepted. The limit was 2 MiB, so a conversation with a few screenshots failed with HTTP 413.
 - A per-agent MCP server that refuses a call no longer loses its upstream session. The session closes only when the connection itself fails, so a claimed Workboard task survives an ordinary error reply.
 
 ### Removed

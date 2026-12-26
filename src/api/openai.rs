@@ -34,7 +34,10 @@ pub fn openai_router_with_subs(token: Option<String>, subs: &[String]) -> Router
             .route("/v1/models", get(list_models))
             .route("/v1/chat/completions", post(chat_completions))
             .route("/v1/responses", post(responses))
-            .route("/v1/embeddings", post(embeddings)),
+            .route("/v1/embeddings", post(embeddings))
+            .layer(axum::extract::DefaultBodyLimit::max(
+                crate::api::MAX_REQUEST_BYTES,
+            )),
         auth_state.clone(),
     )
     .merge(usage_router)
@@ -735,6 +738,21 @@ mod tests {
         let (status, body) = send(app, post("/v1/chat/completions", &req.to_string())).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(body.contains("surface"));
+    }
+
+    /// axum's own limit is 2 MiB, which a few pictures exceed.
+    #[tokio::test]
+    async fn large_bodies_reach_every_model_route() {
+        let state = test_state().await;
+        let app = openai_router(Some("tok".into()))
+            .merge(crate::api::anthropic::anthropic_router(Some("tok".into())))
+            .with_state(state);
+        let req = json!({"model": "no/such", "input": "x".repeat(3 << 20)}).to_string();
+        for path in ["/v1/chat/completions", "/v1/responses", "/v1/messages"] {
+            let (status, body) = send(app.clone(), post(path, &req)).await;
+            assert_ne!(status, StatusCode::PAYLOAD_TOO_LARGE, "{path}: {body}");
+            assert!(body.contains("no/such"), "{path}: {body}");
+        }
     }
 
     #[tokio::test]

@@ -23,7 +23,9 @@ pub fn anthropic_router_with_subs(token: Option<String>, subs: &[String]) -> Rou
     // Anthropic clients listing models get the same catalog; the ids are what
     // matter and the two shapes differ only cosmetically.
     apply_auth(
-        Router::new().route("/v1/messages", post(messages)),
+        Router::new().route("/v1/messages", post(messages)).layer(
+            axum::extract::DefaultBodyLimit::max(crate::api::MAX_REQUEST_BYTES),
+        ),
         crate::auth::auth_state(token, subs),
     )
 }

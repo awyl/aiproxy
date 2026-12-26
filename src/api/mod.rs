@@ -444,6 +444,10 @@ pub fn saved_error_response(saved: crate::alias_failover::SavedError) -> Respons
     (status, axum::Json(saved.body)).into_response()
 }
 
+/// Largest model request. axum's default of 2 MiB is too small for a few pictures; the provider
+/// behind has its own limit.
+pub const MAX_REQUEST_BYTES: usize = 64 << 20;
+
 pub const TARGET_HEADER: &str = "x-aiproxy-target";
 
 /// Report which provider/model target actually served a response.
