@@ -32,6 +32,7 @@ fn allowed(entry: &Map<String, Value>) -> Map<String, Value> {
         "contextWindow",
         "maxTokens",
         "compat",
+        "inputLimits",
     ]
     .into_iter()
     .filter_map(|key| {
@@ -158,12 +159,18 @@ mod tests {
     fn parses_provider_catalog_and_looks_up_nested_account_target_without_routing_fields() {
         let data = parse(json!({"nested/model": {
             "id": "nested/model", "reasoning": true, "api": "unsafe",
+            "inputLimits": {"images": {"resize": {"maxWidth": 2000}}},
             "baseUrl": "https://other.example", "headers": {"Authorization": "secret"}
         }}));
         let catalog = Catalog::from([("openai-codex".into(), data)]);
         assert_eq!(
             lookup(&catalog, "openai-codex=alice/nested/model").unwrap(),
-            json!({"reasoning": true}).as_object().unwrap()
+            json!({
+                "reasoning": true,
+                "inputLimits": {"images": {"resize": {"maxWidth": 2000}}}
+            })
+            .as_object()
+            .unwrap()
         );
         assert!(lookup(&catalog, "openai-codex/unknown").is_none());
     }
