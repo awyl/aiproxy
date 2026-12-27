@@ -15,8 +15,8 @@ pub const MAX_FILE: usize = 512 * 1024;
 pub const MAX_BUNDLE: usize = 4 * 1024 * 1024;
 pub const MAX_FILES: usize = 256;
 // Base64 in the state file inflates stored bundles ~1.33x, so this caps skills before MAX_SKILLS does.
-const MAX_STATE: usize = 64 * 1024 * 1024;
-const MAX_SKILLS: usize = 64;
+pub(crate) const MAX_STATE: usize = 64 * 1024 * 1024;
+const MAX_SKILLS: usize = 1024;
 pub type Files = BTreeMap<String, SkillFile>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -719,8 +719,9 @@ fn validate_state(state: &AdminSnapshot) -> Result<(), SkillsError> {
     if state.version != 1 || state.next_id == 0 || state.skills.len() > MAX_SKILLS {
         return Err(invalid("invalid skills registry"));
     }
-    let mut ids = BTreeSet::new();
     for (name, skill) in &state.skills {
+        // A group change gives all its skills the same revision, so IDs are unique per skill only.
+        let mut ids = BTreeSet::new();
         if (skill.enabled || skill.previous.is_some() || skill.draft.is_none())
             && skill.published.is_none()
         {

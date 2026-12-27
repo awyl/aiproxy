@@ -84,7 +84,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}code{overflow-wrap:anywhere}
 <script>
 const el = id => document.getElementById(id);
 const create = (tag, text) => {const node = document.createElement(tag); node.textContent = text; return node;};
-let editing = null, installEditing = null, busy = false, grantTimer;
+let registry = {}, editing = null, installEditing = null, busy = false, grantTimer;
 function clearGrant() {
   clearTimeout(grantTimer);
   el('draft-secret').textContent = '';
@@ -172,7 +172,7 @@ el('find-skills').onclick=()=>{
   el('server-warning').hidden=!server_warning;
   el('server-warning').textContent=server_warning ? server_warning+(skills.length?' · You can still import instructions only.':'') : '';
   const placeholder=create('option','Choose a skill'); placeholder.value=''; picker.append(placeholder);
-  result.skills.forEach((skill,index)=>{const option=create('option',skill.name+' — '+skill.path); option.value=String(index); picker.append(option);});
+  result.skills.forEach((skill,index)=>{const existing=Object.hasOwn(registry,skill.name), option=create('option',skill.name+' — '+skill.path+(existing?' · already in registry':'')); option.value=String(index); option.disabled=existing; picker.append(option);});
   picker.onchange(); el('import-selection').hidden=false;
   return server ? 'Review the Pi install recipe before staging.' : multi ? 'Choose skills to import together.' : skills.length ? 'Choose a skill to import.' : 'No skill instructions found.';
  });
@@ -191,7 +191,8 @@ function addGroupChoices(skills) {
  for (const skill of skills) {
   const row=create('div',''), label=create('label',''), box=create('input','');
   box.type='checkbox'; box.className='group-choice'; box.value=skill.name;
-  label.append(box,document.createTextNode(' '+skill.name+' — '+skill.path));
+  box.disabled=Object.hasOwn(registry,skill.name);
+  label.append(box,document.createTextNode(' '+skill.name+' — '+skill.path+(box.disabled?' · already in registry':'')));
   row.append(label);
   if (skill.description) row.append(create('p',skill.description));
   const entries=skill.pi_entries ?? [];
@@ -212,7 +213,7 @@ function addGroupChoices(skills) {
 el('select-all-skills').onclick=()=>{
  const selected=new Set();
  for (const box of el('group-choices').querySelectorAll('.group-choice')) {
-  box.checked=!selected.has(box.value);
+  box.checked=!box.disabled && !selected.has(box.value);
   if (box.checked) selected.add(box.value);
   box.onchange();
  }
@@ -383,6 +384,7 @@ function groupCard(key,members) {
  return card;
 }
 function render(skills) {
+ registry=skills;
  if (editing) reset();
  const installPanel=el('install-panel');
  installPanel.hidden=true;

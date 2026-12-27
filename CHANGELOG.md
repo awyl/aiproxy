@@ -10,7 +10,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Ordered model alias targets with HTTP 429 failover before a response starts. Each cooled target recovers at its reset time (60-second fallback), all-cooling requests return the saved 429 body for the earliest reset, and legacy single-string aliases remain accepted. Successful model responses include `X-Aiproxy-Target` with the provider/model target that served the request.
 - `/v1/models` metadata carries pi's `inputLimits` (how large a picture a model takes), so clients can shrink pictures before sending them.
 
+### Changed
+- A skill group import, update or action takes one revision number for the whole group instead of one per skill. Older aiproxy versions cannot open a `skills.json` that contains shared revision numbers.
+- One import takes up to 256 skills (was 64), and the registry holds up to 1,024 (was 64).
+- Group imports and update checks fetch the repository once instead of once per skill.
+
 ### Fixed
+- Importing a skill that is already in the registry is refused by name before anything is downloaded, and the picker marks such skills.
+- Another skill lookup or import can no longer interrupt a group import partway.
 - Model requests up to 64 MiB are accepted. The limit was 2 MiB, so a conversation with a few screenshots failed with HTTP 413.
 - A per-agent MCP server that refuses a call no longer loses its upstream session. The session closes only when the connection itself fails, so a claimed Workboard task survives an ordinary error reply.
 

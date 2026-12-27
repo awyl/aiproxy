@@ -90,7 +90,7 @@ impl IntoResponse for ApiError {
     }
 }
 
-use crate::skills_github::{Github, ImportError, Imported};
+use crate::skills_github::{Github, ImportError, Imported, MAX_IMPORT, selected_source};
 use serde::Deserialize;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -156,11 +156,32 @@ async fn discover(
 ) -> Result<Json<crate::skills_github::Discovery>, ApiError> {
     Ok(Json(github.discover(&req.url).await?))
 }
+fn refuse_existing<'a>(
+    store: &SkillsStore,
+    names: impl Iterator<Item = &'a String>,
+) -> Result<(), ApiError> {
+    let state = store.admin_snapshot();
+    let existing = names
+        .filter(|name| state.skills.contains_key(*name))
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    if existing.is_empty() {
+        return Ok(());
+    }
+    Err(ApiError(
+        StatusCode::CONFLICT,
+        format!(
+            "Already in the registry: {}. Leave out or remove these skills first.",
+            existing.join(", ")
+        ),
+    ))
+}
 async fn import(
     State(store): State<Arc<SkillsStore>>,
     Extension(github): Extension<Github>,
     Json(req): Json<ImportRequest>,
 ) -> Result<Json<AdminSnapshot>, ApiError> {
+    refuse_existing(&store, std::iter::once(&req.name))?;
     let imported = github
         .import(
             &req.url,
@@ -226,28 +247,30 @@ async fn import_group(
     Extension(github): Extension<Github>,
     Json(req): Json<GroupImport>,
 ) -> Result<Json<AdminSnapshot>, ApiError> {
-    if req.skills.is_empty() || req.skills.len() > 64 {
-        return Err(ImportError::Invalid("Select 1–64 skills.").into());
+    if req.skills.is_empty() || req.skills.len() > MAX_IMPORT {
+        return Err(ImportError::Invalid("Select 1–256 skills.").into());
     }
     let mut distinct = std::collections::BTreeSet::new();
     if !req.skills.iter().all(|s| distinct.insert(&s.name)) {
         return Err(ImportError::Invalid("Choose only one folder for each skill name.").into());
     }
-    let mut imported = Vec::new();
-    for selection in req.skills {
-        imported.push(
-            github
-                .import(
-                    &req.url,
-                    &req.commit,
-                    &selection.path,
-                    &selection.name,
-                    selection.pi_entry,
-                    Some(false),
-                )
-                .await?,
-        );
-    }
+    refuse_existing(&store, req.skills.iter().map(|s| &s.name))?;
+    let members = req
+        .skills
+        .into_iter()
+        .map(|s| {
+            let source = selected_source(
+                &req.url,
+                &req.commit,
+                &s.path,
+                &s.name,
+                s.pi_entry,
+                Some(false),
+            )?;
+            Ok((source, s.name))
+        })
+        .collect::<Result<Vec<_>, ImportError>>()?;
+    let imported = github.copy_group(members, false).await?;
     Ok(Json(
         group_write(store, move |state| {
             for skill in imported {
@@ -263,8 +286,8 @@ async fn import_group(
                     req.note.clone(),
                     skill.install,
                 )?;
-                SkillsStore::advance(state)?;
             }
+            SkillsStore::advance(state)?;
             Ok(true)
         })
         .await?,
@@ -315,15 +338,17 @@ async fn check_group(
         )
         .into());
     }
-    let commit = github.resolve_update(source).await?;
-    let mut changed = Vec::new();
     let mut expected = BTreeMap::new();
-    for (name, skill) in members {
+    let mut sources = Vec::new();
+    for (name, skill) in &members {
         let published = skill.published.as_ref().unwrap();
-        expected.insert(name.clone(), published.id);
-        let imported = github
-            .fetch_at(published.source.clone().unwrap(), name, &commit)
-            .await?;
+        expected.insert((*name).clone(), published.id);
+        sources.push((published.source.clone().unwrap(), (*name).clone()));
+    }
+    let imported = github.copy_group(sources, true).await?;
+    let mut changed = Vec::new();
+    for ((_, skill), imported) in members.iter().zip(imported) {
+        let published = skill.published.as_ref().unwrap();
         if !same_contents(published, &imported) {
             changed.push((published.id, imported));
         }
@@ -353,8 +378,8 @@ async fn check_group(
                 None,
                 skill.install,
             )?;
-            SkillsStore::advance(state)?;
         }
+        SkillsStore::advance(state)?;
         Ok(!unchanged)
     })
     .await?;
@@ -405,8 +430,8 @@ async fn apply_group(
             }
             for (name, action) in req.actions {
                 SkillsStore::apply_to(state, &name, action)?;
-                SkillsStore::advance(state)?;
             }
+            SkillsStore::advance(state)?;
             Ok(true)
         })
         .await?,

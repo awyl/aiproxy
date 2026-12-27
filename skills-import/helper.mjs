@@ -26,14 +26,21 @@ export function validateRequest(input) {
     if (!sha(input.commit) || !folder(input.path) || !skillName(input.name)) throw new Error('Invalid skill selection; use Find skills again.');
   } else if (input.action === 'update') {
     if (!folder(input.path) || !skillName(input.name) || !trackedRef(input.ref)) throw new Error('Invalid saved skill source.');
-    if (input.pinned_commit != null && !sha(input.pinned_commit)) throw new Error('Invalid pinned commit.');
-  } else if (input.action === 'resolve') {
-    if (!trackedRef(input.ref)) throw new Error('Invalid tracked ref.');
+  } else if (input.action === 'group') {
+    if ((input.commit != null && !sha(input.commit)) || !trackedRef(input.ref) || !Array.isArray(input.skills) ||
+        !input.skills.length || input.skills.length > 256 || input.skills.some(s => !folder(s?.path) || !skillName(s.name))) {
+      throw new Error('Invalid skill selection; use Find skills again.');
+    }
+    input.skills.forEach(validateOptions);
   } else if (input.action !== 'discover') throw new Error('Unknown importer action.');
+  validateOptions(input);
+  return result;
+}
+
+function validateOptions(input) {
   if (input.server != null && typeof input.server !== 'boolean') throw new Error('Invalid server import mode.');
   if (input.server && input.pi_entry != null) throw new Error('Choose either a server manifest or a Pi extension.');
   if (input.pi_entry != null && (!folder(input.pi_entry) || input.pi_entry === '.')) throw new Error('Invalid Pi extension selection.');
-  return result;
 }
 
 export function choices(skills) {
@@ -164,11 +171,37 @@ export async function serverImport(root, skills, fetchRelease=fetch) {
   }
 }
 
+async function copySelected(root, skills, {server,server_warning}, input) {
+  if (input.server && (!server || server.name!==input.name || (server.path ?? '.')!==input.path)) {
+    throw new Error(server_warning ?? 'Server manifest selection changed; look up the repository again.');
+  }
+  const matched = input.server || (server?.name===input.name && server.path && !input.pi_entry);
+  if (input.server && !server.path) {
+    const skill='---\nname: '+input.name+'\ndescription: Local MCP server from '+server.recipe.package+'\n---\n\nUse the local MCP tools for '+input.name+'.\n';
+    return {name:input.name,files:{'SKILL.md':{data:Buffer.from(skill).toString('base64'),executable:false}},recipe:server.recipe};
+  }
+  if (input.pi_entry) return copyPiSkill(root,input.path,input.name,input.pi_entry);
+  if (!skills.some(s=>s.path===input.path && s.name===input.name)) throw new Error('Selected skill was not found at the chosen folder.');
+  const selected=await resolveSource(join(root,input.path));
+  try {
+    return {...await materialize(selected,input.name,process.cwd()),...(matched && {recipe:server.recipe})};
+  } finally {await selected.dispose();}
+}
+
+export async function copyGroup(root, skills, members) {
+  const metadata = members.every(member=>member.server===false) ? {} : await serverImport(root,skills);
+  const copied = [];
+  for (const member of members) {
+    try { copied.push(await copySelected(root,skills,member.server===false ? {} : metadata,member)); }
+    catch (error) { throw new Error(member.name+': '+error.message); }
+  }
+  return copied;
+}
+
 export async function run(input) {
   input = validateRequest(input);
-  const commit = input.action === 'import' ? input.commit : input.pinned_commit ?? await remoteCommit(input.url,input.ref);
-  if (input.action === 'resolve') return {commit};
-  if (input.action === 'discover' || input.pi_entry || input.server || (input.action==='update' && input.server==null)) {
+  const commit = (input.action === 'import' || input.action === 'group') && input.commit || await remoteCommit(input.url,input.ref);
+  if (input.action === 'discover' || input.action === 'group' || input.pi_entry || input.server || (input.action==='update' && input.server==null)) {
     // The skills SDK does not expose the checkout path. Resolve skills against a single pinned tree
     // so package discovery and the selected Markdown/code cannot come from different revisions.
     const root = await mkdtemp(join(process.cwd(),'repo-'));
@@ -182,6 +215,7 @@ export async function run(input) {
       try {
         const skills = choices(discovered.skills);
         if (skills.length > 256) throw new Error('Repository contains too many skills.');
+        if (input.action === 'group') return {skills:(await copyGroup(root,skills,input.skills)).map(skill=>({...skill,commit}))};
         const metadata = input.server===false ? {} : await serverImport(root,skills);
         const {server,server_warning} = metadata;
         if (input.action === 'discover') {
@@ -192,20 +226,7 @@ export async function run(input) {
           }
           return {commit,skills,...metadata};
         }
-        if (input.server && (!server || server.name!==input.name || (server.path ?? '.')!==input.path)) {
-          throw new Error(server_warning ?? 'Server manifest selection changed; look up the repository again.');
-        }
-        const matched = input.server || (server?.name===input.name && server.path && !input.pi_entry);
-        if (input.server && !server.path) {
-          const skill='---\nname: '+input.name+'\ndescription: Local MCP server from '+server.recipe.package+'\n---\n\nUse the local MCP tools for '+input.name+'.\n';
-          return {name:input.name,files:{'SKILL.md':{data:Buffer.from(skill).toString('base64'),executable:false}},commit,recipe:server.recipe};
-        }
-        if (input.pi_entry) return {...await copyPiSkill(root,input.path,input.name,input.pi_entry),commit};
-        if (!skills.some(s=>s.path===input.path && s.name===input.name)) throw new Error('Selected skill was not found at the chosen folder.');
-        const selected=await resolveSource(join(root,input.path));
-        try {
-          return {...await materialize(selected,input.name,process.cwd()),commit,...(matched && {recipe:server.recipe})};
-        } finally {await selected.dispose();}
+        return {...await copySelected(root,skills,metadata,input),commit};
       } finally {await discovered.dispose();}
     } finally {await rm(root,{recursive:true,force:true});}
   }
@@ -224,7 +245,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     let body = '';
     for await (const chunk of process.stdin) {
       body += chunk;
-      if (body.length > 16384) throw new Error('Importer request is too large.');
+      if (body.length > 512*1024) throw new Error('Importer request is too large.');
     }
     console.log(JSON.stringify(await run(JSON.parse(body))));
   } catch (error) {

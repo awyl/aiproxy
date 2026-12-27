@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, writeFile, readFile, readdir, rm, symlink, lstat } from
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { resolveSource } from 'skills';
-import { choices, materialize, validateRequest, run } from './helper.mjs';
+import { choices, copyGroup, materialize, validateRequest, run } from './helper.mjs';
 
 const commit = 'a'.repeat(40);
 test('reads the published npm/stdio recipe without running it and chooses only advertised instructions', async () => {
@@ -116,6 +116,26 @@ test('live repository discovery copies the selected full-path skill at the disco
   assert.equal(imported.commit,found.commit);
   assert(imported.files['SKILL.md']);
   assert(imported.files['whole-app.md']);
+});
+
+test('copies a group from one checkout and names the member that fails', async () => {
+  const root=await mkdtemp(join(tmpdir(),'aiproxy-group-'));
+  try {
+    for (const name of ['one','two']) {
+      await mkdir(join(root,'skills',name),{recursive:true});
+      await writeFile(join(root,'skills',name,'SKILL.md'),'---\nname: '+name+'\ndescription: Example\n---\nInstructions');
+    }
+    const member=name=>({name,path:'skills/'+name,server:false});
+    const skills=[member('one'),member('two')];
+    const copied=await copyGroup(root,skills,skills);
+    assert.deepEqual(copied.map(skill=>[skill.name,Object.keys(skill.files)]),[['one',['SKILL.md']],['two',['SKILL.md']]]);
+    await assert.rejects(copyGroup(root,skills,[member('one'),member('gone')]),/^Error: gone: .*not found/);
+    const group={action:'group',url:'https://github.com/a/b',commit,skills};
+    validateRequest(group);
+    for (const bad of [[],[{name:'one',path:'../one'}],[{...member('one'),pi_entry:'../x.ts'}],Array(257).fill(member('one'))]) {
+      assert.throws(()=>validateRequest({...group,skills:bad}));
+    }
+  } finally {await rm(root,{recursive:true,force:true});}
 });
 
 test('file count limit includes files in nested directories', async () => {

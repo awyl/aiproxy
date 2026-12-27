@@ -76,6 +76,27 @@ it('discovers repository skills, selects a folder and imports the pinned revisio
  } finally {dom.window.close();}
 });
 
+it('skips skills that are already in the registry when selecting all', async () => {
+ const page=readFileSync(new URL('../../../../../src/skills_page.html',import.meta.url),'utf8');
+ const old={published:{id:1,files:{}}};
+ const dom=new JSDOM(page,{url:'https://proxy.test/skills',runScripts:'dangerously',beforeParse(w){
+  w.fetch=(async(path:string)=>Response.json(path.endsWith('/discover')
+   ? {commit:'a'.repeat(40),skills:['old','new'].map(name=>({name,path:'skills/'+name}))}
+   : {skills:{old}})) as typeof w.fetch;
+ }});
+ try {
+  const doc=dom.window.document;
+  const settle=()=>new Promise(r=>setTimeout(r,5));
+  await settle();
+  (doc.getElementById('folder') as HTMLInputElement).value='https://github.com/test/repo';
+  doc.getElementById('find-skills')!.click(); await settle();
+  doc.getElementById('select-all-skills')!.click();
+  const boxes=[...doc.querySelectorAll<HTMLInputElement>('.group-choice')];
+  expect(boxes.map(box=>[box.value,box.disabled,box.checked])).toEqual([['old',true,false],['new',false,true]]);
+  expect(boxes[0]!.closest('label')!.textContent).toContain('already in registry');
+ } finally {dom.window.close();}
+});
+
 it.each([false,true])('imports members with hooks only on explicit opt-in (%s)', async withHook => {
  const page=readFileSync(new URL('../../../../../src/skills_page.html',import.meta.url),'utf8');
  const commit='a'.repeat(40), url='https://github.com/obra/superpowers';

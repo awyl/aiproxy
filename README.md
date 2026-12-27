@@ -587,6 +587,8 @@ GitHub repository URL such as `https://github.com/erkamyaman/rust-anything`.
 Select **Find skills**, choose one or more skills (folder paths distinguish
 repeated names), and add a **Note to agents** if needed. Import stages the
 selection at the exact commit found by discovery. Review, publish, then enable.
+Skills already in the registry are marked and cannot be selected again. A group
+import, update or action takes one revision number, shared by its skills.
 Repository groups collapse to one card with bulk enable, disable, and delete
 controls. Each skill keeps its own load name. Group update checks review changed
 members together at one commit without adding new upstream skills.

@@ -1,6 +1,8 @@
 //! Public GitHub repository imports through the pinned official skills library.
 use crate::skill_install::{ApprovedInstall, InstallRecipe};
-use crate::skills::{Files, SkillsError, Source, parse_metadata, valid_name, validate_files};
+use crate::skills::{
+    Files, MAX_STATE, SkillsError, Source, parse_metadata, valid_name, validate_files,
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
@@ -9,6 +11,9 @@ use tokio::{
     process::Command,
     sync::Semaphore,
 };
+
+pub(crate) const MAX_IMPORT: usize = 256;
+const MAX_REPLY: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ImportError {
@@ -66,6 +71,10 @@ struct Copied {
     commit: String,
     recipe: Option<InstallRecipe>,
 }
+#[derive(Deserialize)]
+struct CopiedGroup {
+    skills: Vec<Copied>,
+}
 fn slug(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
@@ -109,6 +118,88 @@ fn repository(url: &str) -> Result<Source, ImportError> {
     })
 }
 
+pub(crate) fn selected_source(
+    url: &str,
+    commit: &str,
+    path: &str,
+    name: &str,
+    pi_entry: Option<String>,
+    server: Option<bool>,
+) -> Result<Source, ImportError> {
+    let mut source = repository(url)?;
+    if !sha(commit) || !folder(path) || !valid_name(name) {
+        return Err(ImportError::Invalid(
+            "Invalid skill selection; use Find skills again.",
+        ));
+    }
+    source.folder = path.into();
+    source.commit = commit.into();
+    source.pi_entry = pi_entry;
+    source.server_manifest = server;
+    Ok(source)
+}
+
+fn check_source(source: &Source, name: &str) -> Result<(), ImportError> {
+    if !slug(&source.owner)
+        || !slug(&source.repo)
+        || !folder(&source.folder)
+        || !valid_name(name)
+        || !sha(&source.commit)
+        || source
+            .pi_entry
+            .as_deref()
+            .is_some_and(|path| !file_path(path))
+        || source
+            .tracked_ref
+            .as_ref()
+            .is_some_and(|r| r.len() > 256 || !r.split('/').all(slug))
+    {
+        return Err(ImportError::Invalid("invalid saved skill source"));
+    }
+    Ok(())
+}
+
+fn verify_copy(
+    mut source: Source,
+    name: &str,
+    update: bool,
+    copied: Copied,
+) -> Result<Imported, ImportError> {
+    if copied.name != name || !sha(&copied.commit) || (!update && copied.commit != source.commit) {
+        return Err(ImportError::Upstream(
+            "Skill name or commit did not match the selection.".into(),
+        ));
+    }
+    validate_files(&copied.files)?;
+    let markdown = copied
+        .files
+        .get(&source.skill_path())
+        .ok_or(ImportError::Invalid("missing SKILL.md"))?
+        .bytes()?;
+    if parse_metadata(
+        std::str::from_utf8(&markdown)
+            .map_err(|_| ImportError::Invalid("SKILL.md must be UTF-8"))?,
+    )?
+    .name
+        != name
+    {
+        return Err(ImportError::Invalid("upstream changed the skill name"));
+    }
+    let install = copied.recipe.map(InstallRecipe::approve).transpose()?;
+    if source.server_manifest == Some(true) && install.is_none() {
+        return Err(ImportError::Upstream(
+            "Server import did not return a recipe.".into(),
+        ));
+    }
+    source.commit = copied.commit;
+    Ok(Imported {
+        name: name.into(),
+        files: copied.files,
+        source,
+        install,
+    })
+}
+
 impl Github {
     pub fn new() -> Result<Self, std::io::Error> {
         let installed = std::env::current_exe()?
@@ -128,7 +219,7 @@ impl Github {
 
     pub async fn discover(&self, url: &str) -> Result<Discovery, ImportError> {
         let source = repository(url)?;
-        let result: Discovery = self.run(json!({"action":"discover","url":format!("https://github.com/{}/{}",source.owner,source.repo)})).await?;
+        let result: Discovery = self.run(json!({"action":"discover","url":format!("https://github.com/{}/{}",source.owner,source.repo)}), MAX_REPLY).await?;
         let mut seen = BTreeSet::new();
         if !sha(&result.commit)
             || (result.skills.is_empty()
@@ -139,7 +230,7 @@ impl Github {
                     || server.path.as_deref().is_some_and(|path| !folder(path))
                     || server.recipe.validated_digest().is_err()
             })
-            || result.skills.len() > 256
+            || result.skills.len() > MAX_IMPORT
             || result.skills.iter().any(|s| {
                 !valid_name(&s.name)
                     || !folder(&s.path)
@@ -165,17 +256,8 @@ impl Github {
         pi_entry: Option<String>,
         server: Option<bool>,
     ) -> Result<Imported, ImportError> {
-        let mut source = repository(url)?;
-        if !sha(commit) || !folder(path) || !valid_name(name) {
-            return Err(ImportError::Invalid(
-                "Invalid skill selection; use Find skills again.",
-            ));
-        }
-        source.folder = path.into();
-        source.commit = commit.into();
-        source.pi_entry = pi_entry;
-        source.server_manifest = server;
-        self.copy(source, name, false, None).await
+        let source = selected_source(url, commit, path, name, pi_entry, server)?;
+        self.copy(source, name, false).await
     }
 
     pub async fn fetch(&self, source: Source, name: &str) -> Result<Imported, ImportError> {
@@ -184,107 +266,72 @@ impl Github {
                 "This skill is commit-pinned and has no moving update ref.",
             ));
         }
-        self.copy(source, name, true, None).await
+        self.copy(source, name, true).await
     }
 
-    pub(crate) async fn resolve_update(&self, source: &Source) -> Result<String, ImportError> {
-        #[derive(Deserialize)]
-        struct Revision {
-            commit: String,
-        }
-        let result: Revision = self
-            .run(json!({
-                "action":"resolve",
-                "url":format!("https://github.com/{}/{}", source.owner, source.repo),
-                "ref":source.tracked_ref,
-            }))
-            .await?;
-        if !sha(&result.commit) {
-            return Err(ImportError::Upstream("Invalid resolved commit.".into()));
-        }
-        Ok(result.commit)
-    }
-
-    pub(crate) async fn fetch_at(
+    /// Copies every member from one checkout in one helper run, so the group holds the
+    /// importer once. All members must share a repository, commit and tracked ref.
+    pub(crate) async fn copy_group(
         &self,
-        source: Source,
-        name: &str,
-        commit: &str,
-    ) -> Result<Imported, ImportError> {
-        self.copy(source, name, true, Some(commit)).await
+        members: Vec<(Source, String)>,
+        update: bool,
+    ) -> Result<Vec<Imported>, ImportError> {
+        for (source, name) in &members {
+            check_source(source, name)?;
+        }
+        let first = &members
+            .first()
+            .ok_or(ImportError::Invalid("Select 1–256 skills."))?
+            .0;
+        let copied: CopiedGroup = self
+            .run(
+                json!({
+                    "action":"group",
+                    "url":format!("https://github.com/{}/{}",first.owner,first.repo),
+                    "commit":(!update).then_some(&first.commit), "ref":first.tracked_ref,
+                    "skills":members.iter().map(|(source, name)| json!({
+                        "path":source.folder, "name":name, "pi_entry":source.pi_entry, "server":source.server_manifest,
+                    })).collect::<Vec<_>>(),
+                }),
+                MAX_STATE,
+            )
+            .await?;
+        if copied.skills.len() != members.len()
+            || copied
+                .skills
+                .iter()
+                .any(|skill| skill.commit != copied.skills[0].commit)
+        {
+            return Err(ImportError::Upstream(
+                "Importer returned a different group.".into(),
+            ));
+        }
+        members
+            .into_iter()
+            .zip(copied.skills)
+            .map(|((source, name), copied)| verify_copy(source, &name, update, copied))
+            .collect()
     }
 
     async fn copy(
         &self,
-        mut source: Source,
+        source: Source,
         name: &str,
         update: bool,
-        pinned_commit: Option<&str>,
     ) -> Result<Imported, ImportError> {
-        if !slug(&source.owner)
-            || !slug(&source.repo)
-            || !folder(&source.folder)
-            || !valid_name(name)
-            || !sha(&source.commit)
-            || source
-                .pi_entry
-                .as_deref()
-                .is_some_and(|path| !file_path(path))
-            || source
-                .tracked_ref
-                .as_ref()
-                .is_some_and(|r| r.len() > 256 || !r.split('/').all(slug))
-        {
-            return Err(ImportError::Invalid("invalid saved skill source"));
-        }
+        check_source(&source, name)?;
         let copied: Copied = self
             .run(json!({
                 "action":if update {"update"} else {"import"},
                 "url":format!("https://github.com/{}/{}",source.owner,source.repo),
-                "commit":source.commit, "ref":source.tracked_ref, "pinned_commit":pinned_commit,
+                "commit":source.commit, "ref":source.tracked_ref,
                 "path":source.folder, "name":name, "pi_entry":source.pi_entry, "server":source.server_manifest,
-            }))
+            }), MAX_REPLY)
             .await?;
-        if copied.name != name
-            || !sha(&copied.commit)
-            || (!update && copied.commit != source.commit)
-            || pinned_commit.is_some_and(|commit| copied.commit != commit)
-        {
-            return Err(ImportError::Upstream(
-                "Skill name or commit did not match the selection.".into(),
-            ));
-        }
-        validate_files(&copied.files)?;
-        let markdown = copied
-            .files
-            .get(&source.skill_path())
-            .ok_or(ImportError::Invalid("missing SKILL.md"))?
-            .bytes()?;
-        if parse_metadata(
-            std::str::from_utf8(&markdown)
-                .map_err(|_| ImportError::Invalid("SKILL.md must be UTF-8"))?,
-        )?
-        .name
-            != name
-        {
-            return Err(ImportError::Invalid("upstream changed the skill name"));
-        }
-        let install = copied.recipe.map(InstallRecipe::approve).transpose()?;
-        if source.server_manifest == Some(true) && install.is_none() {
-            return Err(ImportError::Upstream(
-                "Server import did not return a recipe.".into(),
-            ));
-        }
-        source.commit = copied.commit;
-        Ok(Imported {
-            name: name.into(),
-            files: copied.files,
-            source,
-            install,
-        })
+        verify_copy(source, name, update, copied)
     }
 
-    async fn run<T: DeserializeOwned>(&self, input: Value) -> Result<T, ImportError> {
+    async fn run<T: DeserializeOwned>(&self, input: Value, limit: usize) -> Result<T, ImportError> {
         let _permit = self.gate.try_acquire().map_err(|_| ImportError::Busy)?;
         let dir = tempfile::tempdir().map_err(|_| ImportError::Unavailable)?;
         let path = std::env::join_paths(
@@ -340,13 +387,13 @@ impl Github {
                 .write_all(&bytes)
                 .await
                 .map_err(|_| ImportError::Unavailable)?;
-            let mut stdout = child.stdout.take().unwrap().take(4 * 1024 * 1024 + 1);
+            let mut stdout = child.stdout.take().unwrap().take(limit as u64 + 1);
             let mut output = Vec::new();
             stdout
                 .read_to_end(&mut output)
                 .await
                 .map_err(|_| ImportError::Unavailable)?;
-            if output.len() > 4 * 1024 * 1024 {
+            if output.len() > limit {
                 return Err(ImportError::Upstream(
                     "Importer response exceeds the size limit.".into(),
                 ));
@@ -438,7 +485,14 @@ const commit='a'.repeat(40);
 if(input.action==='discover'){
  console.log(JSON.stringify({commit,skills:[{name:'example',description:'Example',path:'skill',...(mode==='hook'?{pi_entries:['pi/hook.ts']}:{} )}]}));
 }else{
- if(input.action==='resolve'){console.log(JSON.stringify({commit:'b'.repeat(40)}));process.exit(0);}
+ if(input.action==='group'){
+  const skills=input.skills.map(({name})=>{
+   const files={'SKILL.md':{data:Buffer.from('---\nname: '+name+'\ndescription: Example\n---\nBODY-TEST\n').toString('base64'),executable:false,blob:null}};
+   if(mode==='old' || (mode==='group-update' && name==='second')) files['whole-app.md']={data:Buffer.from('Companion').toString('base64'),executable:false,blob:null};
+   return {name,files,commit:input.commit ?? 'b'.repeat(40)};
+  });
+  await new Promise(done=>process.stdout.write(JSON.stringify({skills}),done));process.exit(0);
+ }
  const name=input.name;
  const data=Buffer.from('---\nname: '+name+'\ndescription: Example\n---\nBODY-TEST\n').toString('base64');
  const files={'SKILL.md':{data,executable:false,blob:null}};
@@ -448,12 +502,12 @@ if(input.action==='discover'){
    console.log(JSON.stringify({name:'example',commit,files,...(input.server!==false && {recipe})}));
    process.exit(0);
  }
- if(mode==='old' || (mode==='group-update' && name==='second')) files['whole-app.md']={data:Buffer.from('Companion').toString('base64'),executable:false,blob:null};
+ if(mode==='old') files['whole-app.md']={data:Buffer.from('Companion').toString('base64'),executable:false,blob:null};
  if(input.pi_entry==='pi/hook.ts'){
   const hook={entry:input.pi_entry,skill_path:'skill/SKILL.md'};
   const code=Buffer.from('export default function(){ /* '+mode+' */ }').toString('base64');
   console.log(JSON.stringify({name:'example',commit,files:{'skill/SKILL.md':files['SKILL.md'],'pi/hook.ts':{data:code,executable:false}},hook}));
- } else console.log(JSON.stringify({name,commit:input.pinned_commit ?? commit,files}));
+ } else console.log(JSON.stringify({name,commit,files}));
 }
 "#).unwrap();
         let importer = Github {
@@ -494,6 +548,14 @@ if(input.action==='discover'){
         ]});
         let (status, staged) = request(&app, "/api/skills/import-group", import.clone()).await;
         assert_eq!(status, 200, "{staged}");
+        // One helper run copies the whole group, and the group takes one revision number.
+        let request_path = dir.path().join("request.json");
+        let sent: Value = serde_json::from_slice(&std::fs::read(&request_path).unwrap()).unwrap();
+        assert_eq!(sent["skills"].as_array().unwrap().len(), 2);
+        for name in ["example", "second"] {
+            assert_eq!(staged["skills"][name]["draft"]["id"], 1);
+        }
+        assert_eq!(staged["next_id"], 2);
         let publish = |bad| {
             json!({"actions":{
                 "example":{"action":"publish","draft_revision":staged["skills"]["example"]["draft"]["id"],"base_revision":null},
@@ -513,7 +575,10 @@ if(input.action==='discover'){
                 .0,
             200
         );
+        let reopened = SkillsStore::open(dir.path().join("store.json")).unwrap();
         for name in ["example", "second"] {
+            let skills = reopened.admin_snapshot().skills;
+            assert_eq!(skills[name].published.as_ref().unwrap().id, 2);
             let rev = store.admin_snapshot().skills[name]
                 .published
                 .as_ref()
@@ -530,10 +595,15 @@ if(input.action==='discover'){
                 .unwrap();
             assert!(store.load(name).is_ok());
         }
-        assert_eq!(
-            request(&app, "/api/skills/import-group", import).await.0,
-            409
+        // A name clash is reported by name before anything is downloaded.
+        std::fs::remove_file(&request_path).unwrap();
+        let (status, body) = request(&app, "/api/skills/import-group", import).await;
+        assert_eq!(status, 409);
+        assert!(
+            body["error"].as_str().unwrap().contains("example, second"),
+            "{body}"
         );
+        assert!(!request_path.exists());
         std::fs::write(dir.path().join("mode"), "group-update").unwrap();
         let (status, updated) =
             request(&app, "/api/skills/groups/test/repo/check-update", json!({})).await;
@@ -566,6 +636,26 @@ if(input.action==='discover'){
         assert!(store.load("example").is_ok() && store.load("second").is_ok());
         assert_eq!(request(&app, path, remove(false)).await.0, 200);
         assert!(store.admin_snapshot().skills.is_empty());
+    }
+
+    #[tokio::test]
+    async fn group_import_takes_every_skill_discovery_can_list() {
+        let (dir, github) = fixture();
+        let path = dir.path().join("store.json");
+        let store = Arc::new(SkillsStore::open(path.clone()).unwrap());
+        let app = crate::skills_api::router(store, Default::default(), github);
+        let import = |count| {
+            let skills = (0..count)
+                .map(|i| json!({"name":format!("skill-{i}"),"path":format!("skills/skill-{i}")}))
+                .collect::<Vec<_>>();
+            json!({"url":"https://github.com/test/repo","commit":COMMIT,"skills":skills})
+        };
+        let url = "/api/skills/import-group";
+        assert_eq!(request(&app, url, import(MAX_IMPORT + 1)).await.0, 400);
+        let (status, body) = request(&app, url, import(MAX_IMPORT)).await;
+        assert_eq!(status, 200, "{body}");
+        let reopened = SkillsStore::open(path).unwrap().admin_snapshot();
+        assert_eq!(reopened.skills.len(), MAX_IMPORT);
     }
 
     #[tokio::test]
