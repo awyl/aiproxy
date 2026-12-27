@@ -47,6 +47,9 @@ pub(crate) struct Choice {
 pub(crate) struct Discovery {
     pub commit: String,
     pub skills: Vec<Choice>,
+    /// Only read from the helper; the API answers with a group name made from it.
+    #[serde(default, skip_serializing)]
+    pub plugin: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<ServerChoice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -92,7 +95,7 @@ fn file_path(s: &str) -> bool {
 fn sha(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
-fn repository(url: &str) -> Result<Source, ImportError> {
+pub(crate) fn repository(url: &str) -> Result<Source, ImportError> {
     let invalid =
         ImportError::Invalid("Enter a public HTTPS GitHub repository URL, not a skill-folder URL.");
     let path = url.strip_prefix("https://github.com/").ok_or(invalid)?;
@@ -483,7 +486,7 @@ if(mode==='invalid'){console.log('{}');process.exit(0);}
 if(mode==='flood'){await new Promise(done=>process.stdout.write('x'.repeat(5*1024*1024),done));process.exit(0);}
 const commit='a'.repeat(40);
 if(input.action==='discover'){
- console.log(JSON.stringify({commit,skills:[{name:'example',description:'Example',path:'skill',...(mode==='hook'?{pi_entries:['pi/hook.ts']}:{} )}]}));
+ console.log(JSON.stringify({commit,...(mode==='plugin'?{plugin:'My Plugin'}:{}),skills:[{name:'example',description:'Example',path:'skill',...(mode==='hook'?{pi_entries:['pi/hook.ts']}:{} )}]}));
 }else{
  if(input.action==='group'){
   const skills=input.skills.map(({name})=>{
@@ -543,7 +546,7 @@ if(input.action==='discover'){
         let (dir, github) = fixture();
         let store = Arc::new(SkillsStore::open(dir.path().join("store.json")).unwrap());
         let app = crate::skills_api::router(store.clone(), Default::default(), github);
-        let import = json!({"url":"https://github.com/test/repo","commit":COMMIT,"skills":[
+        let import = json!({"url":"https://github.com/test/repo","group":"repo","commit":COMMIT,"skills":[
             {"name":"example","path":"skill"},{"name":"second","path":"second"}
         ]});
         let (status, staged) = request(&app, "/api/skills/import-group", import.clone()).await;
@@ -552,14 +555,14 @@ if(input.action==='discover'){
         let request_path = dir.path().join("request.json");
         let sent: Value = serde_json::from_slice(&std::fs::read(&request_path).unwrap()).unwrap();
         assert_eq!(sent["skills"].as_array().unwrap().len(), 2);
-        for name in ["example", "second"] {
+        for name in ["repo:example", "repo:second"] {
             assert_eq!(staged["skills"][name]["draft"]["id"], 1);
         }
         assert_eq!(staged["next_id"], 2);
         let publish = |bad| {
             json!({"actions":{
-                "example":{"action":"publish","draft_revision":staged["skills"]["example"]["draft"]["id"],"base_revision":null},
-                "second":{"action":"publish","draft_revision":if bad {json!(999)} else {staged["skills"]["second"]["draft"]["id"].clone()},"base_revision":null}
+                "repo:example":{"action":"publish","draft_revision":staged["skills"]["repo:example"]["draft"]["id"],"base_revision":null},
+                "repo:second":{"action":"publish","draft_revision":if bad {json!(999)} else {staged["skills"]["repo:second"]["draft"]["id"].clone()},"base_revision":null}
             }})
         };
         assert_eq!(
@@ -568,7 +571,11 @@ if(input.action==='discover'){
                 .0,
             409
         );
-        assert!(store.admin_snapshot().skills["example"].published.is_none());
+        assert!(
+            store.admin_snapshot().skills["repo:example"]
+                .published
+                .is_none()
+        );
         assert_eq!(
             request(&app, "/api/skills/groups/test/repo/actions", publish(false))
                 .await
@@ -576,7 +583,7 @@ if(input.action==='discover'){
             200
         );
         let reopened = SkillsStore::open(dir.path().join("store.json")).unwrap();
-        for name in ["example", "second"] {
+        for name in ["repo:example", "repo:second"] {
             let skills = reopened.admin_snapshot().skills;
             assert_eq!(skills[name].published.as_ref().unwrap().id, 2);
             let rev = store.admin_snapshot().skills[name]
@@ -606,17 +613,20 @@ if(input.action==='discover'){
             json!({"actions":actions})
         };
         let actions = "/api/skills/groups/test/repo/actions";
-        let mixed = list_only(&[("example", true), ("second", false)]);
+        let mixed = list_only(&[("repo:example", true), ("repo:second", false)]);
         assert_eq!(request(&app, actions, mixed).await.0, 200);
         assert_eq!(store.catalog(None).len(), 1);
-        let partial = list_only(&[("second", true)]);
+        let partial = list_only(&[("repo:second", true)]);
         assert_eq!(request(&app, actions, partial).await.0, 409);
         // A name clash is reported by name before anything is downloaded.
         std::fs::remove_file(&request_path).unwrap();
         let (status, body) = request(&app, "/api/skills/import-group", import).await;
         assert_eq!(status, 409);
         assert!(
-            body["error"].as_str().unwrap().contains("example, second"),
+            body["error"]
+                .as_str()
+                .unwrap()
+                .contains("repo:example, repo:second"),
             "{body}"
         );
         assert!(!request_path.exists());
@@ -625,33 +635,147 @@ if(input.action==='discover'){
             request(&app, "/api/skills/groups/test/repo/check-update", json!({})).await;
         assert_eq!(status, 200, "{updated}");
         assert_eq!(
-            updated["skills"]["example"]["draft"]["source"]["commit"],
+            updated["skills"]["repo:example"]["draft"]["source"]["commit"],
             "b".repeat(40)
         );
-        assert!(updated["skills"]["second"]["draft"].is_null());
+        assert!(updated["skills"]["repo:second"]["draft"].is_null());
 
         let path = "/api/skills/groups/test/repo/actions";
         let toggle = |enabled| {
             json!({"actions":{
-                "example":{"action":"set_enabled","revision":updated["skills"]["example"]["published"]["id"],"enabled":enabled},
-                "second":{"action":"set_enabled","revision":updated["skills"]["second"]["published"]["id"],"enabled":enabled}
+                "repo:example":{"action":"set_enabled","revision":updated["skills"]["repo:example"]["published"]["id"],"enabled":enabled},
+                "repo:second":{"action":"set_enabled","revision":updated["skills"]["repo:second"]["published"]["id"],"enabled":enabled}
             }})
         };
         assert_eq!(request(&app, path, toggle(false)).await.0, 200);
         assert!(store.load("example").is_err() && store.load("second").is_err());
         assert_eq!(request(&app, path, toggle(true)).await.0, 200);
         assert!(store.load("example").is_ok() && store.load("second").is_ok());
-        assert!(store.admin_snapshot().skills["example"].draft.is_some());
+        assert!(
+            store.admin_snapshot().skills["repo:example"]
+                .draft
+                .is_some()
+        );
         let remove = |stale: bool| {
             json!({"actions":{
-                "example":{"action":"remove","revision":updated["skills"]["example"]["published"]["id"],"draft_revision":updated["skills"]["example"]["draft"]["id"]},
-                "second":{"action":"remove","revision":if stale {json!(999)} else {updated["skills"]["second"]["published"]["id"].clone()},"draft_revision":null}
+                "repo:example":{"action":"remove","revision":updated["skills"]["repo:example"]["published"]["id"],"draft_revision":updated["skills"]["repo:example"]["draft"]["id"]},
+                "repo:second":{"action":"remove","revision":if stale {json!(999)} else {updated["skills"]["repo:second"]["published"]["id"].clone()},"draft_revision":null}
             }})
         };
         assert_eq!(request(&app, path, remove(true)).await.0, 409);
         assert!(store.load("example").is_ok() && store.load("second").is_ok());
         assert_eq!(request(&app, path, remove(false)).await.0, 200);
         assert!(store.admin_snapshot().skills.is_empty());
+    }
+
+    #[tokio::test]
+    async fn repositories_get_their_own_group() {
+        let (dir, github) = fixture();
+        let path = dir.path().join("store.json");
+        let store = Arc::new(SkillsStore::open(path.clone()).unwrap());
+        let app = crate::skills_api::router(store.clone(), Default::default(), github);
+        let body = |repo: &str, group: &str, name: &str| json!({"url":format!("https://github.com/{repo}"),"group":group,"commit":COMMIT,"path":"skill","name":name});
+        let discover = |repo: &str| json!({"url":format!("https://github.com/{repo}")});
+        std::fs::write(dir.path().join("mode"), "plugin").unwrap();
+        let (_, found) = request(&app, "/api/skills/discover", discover("test/repo")).await;
+        assert_eq!(found["group"], "my-plugin");
+        assert_eq!(found["group_locked"], false);
+        assert!(found.get("plugin").is_none());
+        std::fs::write(dir.path().join("mode"), "old").unwrap();
+        let (_, found) = request(&app, "/api/skills/discover", discover("test/repo")).await;
+        assert_eq!(found["group"], "repo");
+
+        let import = "/api/skills/import";
+        for group in ["local", "Bad Name", "a:b", ""] {
+            let (status, reply) = request(&app, import, body("test/repo", group, "example")).await;
+            assert_eq!(status, 400, "{group}: {reply}");
+        }
+        assert_eq!(
+            request(&app, import, body("test/repo", "g", "example"))
+                .await
+                .0,
+            200
+        );
+        let (_, found) = request(&app, "/api/skills/discover", discover("Test/Repo")).await;
+        assert_eq!(found["group"], "g");
+        assert_eq!(found["group_locked"], true);
+
+        let (status, reply) = request(&app, import, body("other/repo", "g", "example")).await;
+        assert_eq!(status, 409);
+        assert_eq!(
+            reply["error"],
+            "Group g belongs to test/repo. Choose another name."
+        );
+        let (status, reply) = request(&app, import, body("test/repo", "h", "second")).await;
+        assert_eq!(status, 409);
+        assert!(reply["error"].as_str().unwrap().contains("group g"));
+        // The same short name fits in another group.
+        assert_eq!(
+            request(&app, import, body("other/repo", "h", "example"))
+                .await
+                .0,
+            200
+        );
+        assert_eq!(
+            request(&app, import, body("test/repo", "g", "second"))
+                .await
+                .0,
+            200
+        );
+
+        let revision = |key: &str| {
+            let state = store.admin_snapshot();
+            let draft_revision = state.skills[key].draft.as_ref().unwrap().id;
+            let publish = Action::Publish {
+                draft_revision,
+                base_revision: None,
+                hook_sha256: None,
+                install_sha256: None,
+            };
+            let state = store.apply(key, publish).unwrap();
+            state.skills[key].published.as_ref().unwrap().id
+        };
+        let (example, second) = (revision("g:example"), revision("g:second"));
+        let enabled = true;
+        store
+            .apply(
+                "g:example",
+                Action::SetEnabled {
+                    revision: example,
+                    enabled,
+                },
+            )
+            .unwrap();
+        let listed = false;
+        store
+            .apply(
+                "g:second",
+                Action::SetListed {
+                    revision: second,
+                    listed,
+                },
+            )
+            .unwrap();
+        let before = store.admin_snapshot().skills;
+        let rename = "/api/skills/groups/test/repo/rename";
+        assert_eq!(request(&app, rename, json!({"group":"h"})).await.0, 409);
+        assert_eq!(request(&app, rename, json!({"group":"local"})).await.0, 400);
+        let missing = "/api/skills/groups/no/repo/rename";
+        assert_eq!(request(&app, missing, json!({"group":"n"})).await.0, 404);
+        assert_eq!(request(&app, rename, json!({"group":"new"})).await.0, 200);
+        let after = SkillsStore::open(path).unwrap().admin_snapshot().skills;
+        assert_eq!(
+            after.keys().collect::<Vec<_>>(),
+            ["h:example", "new:example", "new:second"]
+        );
+        for name in ["example", "second"] {
+            assert_eq!(after[&format!("new:{name}")], before[&format!("g:{name}")]);
+        }
+        let update = "/api/skills/groups/test/repo/check-update";
+        std::fs::write(dir.path().join("mode"), "group-update").unwrap();
+        let (status, updated) = request(&app, update, json!({})).await;
+        assert_eq!(status, 200, "{updated}");
+        assert!(updated["skills"]["new:example"]["draft"].is_object());
     }
 
     #[tokio::test]
@@ -664,7 +788,7 @@ if(input.action==='discover'){
             let skills = (0..count)
                 .map(|i| json!({"name":format!("skill-{i}"),"path":format!("skills/skill-{i}")}))
                 .collect::<Vec<_>>();
-            json!({"url":"https://github.com/test/repo","commit":COMMIT,"skills":skills})
+            json!({"url":"https://github.com/test/repo","group":"repo","commit":COMMIT,"skills":skills})
         };
         let url = "/api/skills/import-group";
         assert_eq!(request(&app, url, import(MAX_IMPORT + 1)).await.0, 400);
@@ -691,14 +815,14 @@ if(input.action==='discover'){
         let (status, body) = request(
             &app,
             "/api/skills/import",
-            json!({"url":url,"commit":COMMIT,"path":"skill","name":"example","server":true}),
+            json!({"url":url,"group":"repo","commit":COMMIT,"path":"skill","name":"example","server":true}),
         )
         .await;
         assert_eq!(status, 200, "{body}");
-        let draft = &body["skills"]["example"]["draft"];
+        let draft = &body["skills"]["repo:example"]["draft"];
         assert_eq!(draft["install"]["recipe"]["version"], "1.0.0");
         let id = &draft["id"];
-        let actions = "/api/skills/example/actions";
+        let actions = "/api/skills/repo:example/actions";
         assert_eq!(
             request(
                 &app,
@@ -711,16 +835,16 @@ if(input.action==='discover'){
         );
         let (status,body)=request(&app,actions,json!({"action":"publish","draft_revision":id,"install_sha256":draft["install"]["sha256"]})).await;
         assert_eq!(status, 200, "{body}");
-        let published = &body["skills"]["example"]["published"];
+        let published = &body["skills"]["repo:example"]["published"];
         let revision = &published["id"];
-        let update = "/api/skills/example/check-update";
+        let update = "/api/skills/repo:example/check-update";
         let (status, body) = request(&app, update, json!({"revision":revision})).await;
         assert_eq!(status, 200, "{body}");
         assert_eq!(body["message"], "No skill changes.");
         std::fs::write(&mode, "recipe2").unwrap();
         let (status, body) = request(&app, update, json!({"revision":revision})).await;
         assert_eq!(status, 200, "{body}");
-        let candidate = &body["skills"]["example"];
+        let candidate = &body["skills"]["repo:example"];
         assert_eq!(candidate["draft"]["files"], published["files"]);
         assert_eq!(candidate["draft"]["install"]["recipe"]["version"], "2.0.0");
         assert_eq!(
@@ -747,30 +871,30 @@ if(input.action==='discover'){
             let (status, body) = request(
                 &app,
                 "/api/skills/import",
-                json!({"url":url,"commit":COMMIT,"path":"skill","name":"example","server":mode}),
+                json!({"url":url,"group":"repo","commit":COMMIT,"path":"skill","name":"example","server":mode}),
             )
             .await;
             assert_eq!(status, 200, "{body}");
-            let id = &body["skills"]["example"]["draft"]["id"];
+            let id = &body["skills"]["repo:example"]["draft"]["id"];
             let (status, body) = request(
                 &app,
-                "/api/skills/example/actions",
+                "/api/skills/repo:example/actions",
                 json!({"action":"publish","draft_revision":id}),
             )
             .await;
             assert_eq!(status, 200, "{body}");
-            let revision = &body["skills"]["example"]["published"]["id"];
+            let revision = &body["skills"]["repo:example"]["published"]["id"];
             std::fs::write(dir.path().join("mode"), "recipe1").unwrap();
             let (status, body) = request(
                 &app,
-                "/api/skills/example/check-update",
+                "/api/skills/repo:example/check-update",
                 json!({"revision":revision}),
             )
             .await;
             assert_eq!(status, 200, "{body}");
             if mode.is_none() {
                 assert_eq!(
-                    body["skills"]["example"]["draft"]["install"]["recipe"]["version"],
+                    body["skills"]["repo:example"]["draft"]["install"]["recipe"]["version"],
                     "1.0.0"
                 );
             } else {
@@ -796,14 +920,14 @@ if(input.action==='discover'){
         let (status, found) = request(&app, "/api/skills/discover", json!({"url":url})).await;
         assert_eq!(status, 200);
         assert_eq!(found["skills"][0]["pi_entries"], json!(["pi/hook.ts"]));
-        let (status, imported) = request(&app, "/api/skills/import", json!({"url":url,"commit":COMMIT,"path":"skill","name":"example","pi_entry":"pi/hook.ts"})).await;
+        let (status, imported) = request(&app, "/api/skills/import", json!({"url":url,"group":"repo","commit":COMMIT,"path":"skill","name":"example","pi_entry":"pi/hook.ts"})).await;
         assert_eq!(status, 200, "{imported}");
-        let draft = &imported["skills"]["example"]["draft"];
+        let draft = &imported["skills"]["repo:example"]["draft"];
         let id = draft["id"].as_u64().unwrap();
         let digest = draft["pi_hook"]["sha256"].as_str().unwrap();
         assert_eq!(digest.len(), 64);
         assert_eq!(draft["pi_hook"]["skill_path"], "skill/SKILL.md");
-        let actions = "/api/skills/example/actions";
+        let actions = "/api/skills/repo:example/actions";
         for payload in [
             json!({"action":"publish","draft_revision":id}),
             json!({"action":"publish","draft_revision":id,"hook_sha256":"wrong"}),
@@ -817,7 +941,7 @@ if(input.action==='discover'){
         )
         .await;
         assert_eq!(status, 200, "{published}");
-        let revision = published["skills"]["example"]["published"]["id"]
+        let revision = published["skills"]["repo:example"]["published"]["id"]
             .as_u64()
             .unwrap();
         assert_eq!(
@@ -841,12 +965,12 @@ if(input.action==='discover'){
         std::fs::write(dir.path().join("mode"), "changed-hook").unwrap();
         let (status, updated) = request(
             &app,
-            "/api/skills/example/check-update",
+            "/api/skills/repo:example/check-update",
             json!({"revision":revision}),
         )
         .await;
         assert_eq!(status, 200, "{updated}");
-        let skill = &updated["skills"]["example"];
+        let skill = &updated["skills"]["repo:example"];
         assert_eq!(skill["published"]["pi_hook"]["sha256"], digest);
         assert_ne!(skill["draft"]["pi_hook"]["sha256"], digest);
     }
@@ -901,18 +1025,18 @@ if(input.action==='discover'){
         assert_eq!(found["commit"], COMMIT);
         assert_eq!(found["skills"][0]["path"], "skill");
         assert!(!found.to_string().contains("BODY-TEST"));
-        let (status,snapshot)=request(&app,"/api/skills/import",json!({"url":"https://github.com/test/repo","commit":COMMIT,"path":"skill","name":"example","note":"Check local tools"})).await;
+        let (status,snapshot)=request(&app,"/api/skills/import",json!({"url":"https://github.com/test/repo","group":"repo","commit":COMMIT,"path":"skill","name":"example","note":"Check local tools"})).await;
         assert_eq!(status, 200, "{snapshot}");
         assert_eq!(
-            snapshot["skills"]["example"]["draft"]["note"],
+            snapshot["skills"]["repo:example"]["draft"]["note"],
             "Check local tools"
         );
-        let draft = snapshot["skills"]["example"]["draft"]["id"]
+        let draft = snapshot["skills"]["repo:example"]["draft"]["id"]
             .as_u64()
             .unwrap();
         let published = store
             .apply(
-                "example",
+                "repo:example",
                 Action::Publish {
                     draft_revision: draft,
                     base_revision: None,
@@ -921,10 +1045,14 @@ if(input.action==='discover'){
                 },
             )
             .unwrap();
-        let revision = published.skills["example"].published.as_ref().unwrap().id;
+        let revision = published.skills["repo:example"]
+            .published
+            .as_ref()
+            .unwrap()
+            .id;
         store
             .apply(
-                "example",
+                "repo:example",
                 Action::SetEnabled {
                     revision,
                     enabled: true,
@@ -932,38 +1060,43 @@ if(input.action==='discover'){
             )
             .unwrap();
         let check = json!({"revision":revision});
-        let (status, body) = request(&app, "/api/skills/example/check-update", check.clone()).await;
+        let (status, body) =
+            request(&app, "/api/skills/repo:example/check-update", check.clone()).await;
         assert_eq!(status, 200);
         assert_eq!(body["message"], "No skill changes.");
         std::fs::write(dir.path().join("mode"), "invalid").unwrap();
         assert_eq!(
-            request(&app, "/api/skills/example/check-update", check.clone())
+            request(&app, "/api/skills/repo:example/check-update", check.clone())
                 .await
                 .0,
             502
         );
-        assert!(store.admin_snapshot().skills["example"].draft.is_none());
+        assert!(
+            store.admin_snapshot().skills["repo:example"]
+                .draft
+                .is_none()
+        );
         std::fs::write(dir.path().join("mode"), "pause").unwrap();
         let (app2, check2) = (app.clone(), check.clone());
         let pending = tokio::spawn(async move {
-            request(&app2, "/api/skills/example/check-update", check2).await
+            request(&app2, "/api/skills/repo:example/check-update", check2).await
         });
         started(dir.path()).await;
-        let published = published.skills["example"].published.as_ref().unwrap();
+        let published = published.skills["repo:example"].published.as_ref().unwrap();
         let concurrent = store
             .stage_import(
-                "example",
+                "repo:example",
                 published.files.clone(),
                 published.source.clone().unwrap(),
                 Some(revision),
                 None,
             )
             .unwrap();
-        let other_draft = concurrent.skills["example"].draft.as_ref().unwrap().id;
+        let other_draft = concurrent.skills["repo:example"].draft.as_ref().unwrap().id;
         std::fs::write(dir.path().join("resume"), "").unwrap();
         assert_eq!(pending.await.unwrap().0, 409);
         assert_eq!(
-            store.admin_snapshot().skills["example"]
+            store.admin_snapshot().skills["repo:example"]
                 .draft
                 .as_ref()
                 .unwrap()
@@ -972,17 +1105,17 @@ if(input.action==='discover'){
         );
         store
             .apply(
-                "example",
+                "repo:example",
                 Action::Reject {
                     draft_revision: other_draft,
                 },
             )
             .unwrap();
         std::fs::write(dir.path().join("mode"), "delete").unwrap();
-        let (status, _) = request(&app, "/api/skills/example/check-update", check).await;
+        let (status, _) = request(&app, "/api/skills/repo:example/check-update", check).await;
         assert_eq!(status, 200);
         let snapshot = store.admin_snapshot();
-        let draft = snapshot.skills["example"].draft.as_ref().unwrap();
+        let draft = snapshot.skills["repo:example"].draft.as_ref().unwrap();
         assert_eq!(draft.note.as_deref(), Some("Check local tools"));
         assert!(!draft.files.contains_key("whole-app.md"));
         assert!(store.read_file("example", revision, "whole-app.md").is_ok());

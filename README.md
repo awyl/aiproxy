@@ -590,7 +590,20 @@ selection at the exact commit found by discovery. Review, publish, then enable.
 Skills already in the registry are marked and cannot be selected again. A group
 import, update or action takes one revision number, shared by its skills.
 Repository groups collapse to one card with bulk enable, disable, and delete
-controls. Each skill keeps its own load name.
+controls.
+
+An imported skill's full name is `group:name`, for example
+`superpowers:brainstorming`, so two repositories can use the same skill name. One
+repository has one group. **Group name** suggests the plugin name from
+`.claude-plugin`, or else the repository name; **Rename group** changes it later.
+Skills you write here have no group. Agents can also load a skill by its short
+name while only one enabled skill has it; a skill without a group comes first.
+After a rename, update full names saved elsewhere, such as in `loadSkills`.
+
+An `aiproxy-skills.json` from before groups is converted when aiproxy starts, with
+each repository as a group. The old file is kept beside it as
+`aiproxy-skills.json.v1.bak`. To go back to an older aiproxy, stop aiproxy and put
+that copy back; later skill changes are lost.
 
 **Agents see** on a group card chooses which of its skills agents find in their
 skill list: all of them, or only one, such as an entry skill that names the

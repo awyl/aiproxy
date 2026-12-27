@@ -171,6 +171,16 @@ export async function serverImport(root, skills, fetchRelease=fetch) {
   }
 }
 
+export async function pluginName(root) {
+  const named = value => typeof value?.name==='string' && value.name && value.name.length<=128 ? value.name : undefined;
+  const read = async file => {
+    try {return JSON.parse((await fileAt(root,'.claude-plugin/'+file)).bytes.toString('utf8'));}
+    catch {return undefined;}
+  };
+  const plugins = (await read('marketplace.json'))?.plugins;
+  return named(await read('plugin.json')) ?? (Array.isArray(plugins) && plugins.length===1 ? named(plugins[0]) : undefined);
+}
+
 async function copySelected(root, skills, {server,server_warning}, input) {
   if (input.server && (!server || server.name!==input.name || (server.path ?? '.')!==input.path)) {
     throw new Error(server_warning ?? 'Server manifest selection changed; look up the repository again.');
@@ -224,7 +234,7 @@ export async function run(input) {
             const entries = await piEntries(root,skill.path);
             if (entries.length) skill.pi_entries = entries;
           }
-          return {commit,skills,...metadata};
+          return {commit,skills,plugin:await pluginName(root),...metadata};
         }
         return {...await copySelected(root,skills,metadata,input),commit};
       } finally {await discovered.dispose();}

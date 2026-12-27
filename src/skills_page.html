@@ -72,6 +72,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}code{overflow-wrap:anywhere}
 <fieldset id="group-picker" hidden><legend>Skills to import together</legend>
 <button type="button" id="select-all-skills">Select all</button><div id="group-choices"></div></fieldset>
 <div id="pi-entry-row" hidden><label for="pi-entry">Pi extension</label><select id="pi-entry"></select></div>
+<label for="import-group">Group name</label><input id="import-group" maxlength="64"><p class="skill-description" id="group-help"></p>
 <label for="import-note">Note to agents</label><textarea id="import-note" rows="3" placeholder="Local setup or extra guidance (optional)"></textarea>
 <div class="form-actions"><button class="primary" id="stage-import">Import as draft</button></div></div></form></details>
 <details class="agent-access"><summary>Agent draft access</summary><p>Generate a temporary token when an agent asks to create or edit a skill draft. Give it to the agent to pass as draft_token in save_skill_draft. It cannot publish skills. A new token replaces the old one.</p><button id="generate-draft-token">Generate draft token</button><button id="revoke-draft-token">Revoke draft token</button><p id="draft-grant" hidden><code id="draft-secret"></code> · <span id="draft-expiry"></span></p></details>
@@ -133,6 +134,7 @@ el('generate-draft-token').onclick = () => request('/api/skills/draft-token', nu
   grantTimer = setTimeout(clearGrant, grant.expires_in_seconds * 1000);
 }, 'POST');
 el('revoke-draft-token').onclick = () => request('/api/skills/draft-token', null, 'Draft token revoked.', clearGrant, 'DELETE');
+const shortName = name => name.split(':').pop();
 function endpoint(name, action='actions') {return '/api/skills/'+encodeURIComponent(name)+'/'+action;}
 function apply(name, action, fields, after) {return request(endpoint(name), {action,...fields}, 'Saved.', after);}
 el('editor').onsubmit = event => {
@@ -160,22 +162,25 @@ el('find-skills').onclick=()=>{
  discovery=null; el('import-selection').hidden=true;
  request('/api/skills/discover',{url},'Choose a skill to import.',result=>{
   if (generation!==searchGeneration || el('folder').value.trim()!==url) return 'Repository changed. Click Find skills again.';
-  const {skills,server,server_warning}=result;
+  const {skills,server,server_warning,group,group_locked}=result;
+  const isRegistered=name=>group_locked && Object.hasOwn(registry,group+':'+name);
   discovery={url,commit:result.commit,skills,server};
+  el('import-group').value=group; el('import-group').readOnly=group_locked;
+  el('group-help').textContent=group_locked ? 'This repository already has a group. Rename it on its card.' : 'Agents see each skill as '+group+':name. A short name such as the plugin name works best.';
   const picker=el('skill-choice'); picker.replaceChildren();
   const multi=!server && new Set(skills.map(skill=>skill.name)).size>1;
   picker.disabled=Boolean(server) || multi;
   el('skill-picker').hidden=Boolean(server) || multi || !skills.length;
   el('group-picker').hidden=!multi;
   el('group-choices').replaceChildren();
-  if (multi) addGroupChoices(skills);
+  if (multi) addGroupChoices(skills,isRegistered);
   el('stage-import').disabled=!server && !skills.length;
   el('server-preview').hidden=!server;
   el('server-preview').textContent=server ? server.name+' · '+(server.path ?? 'No upstream instructions selected')+'\n'+JSON.stringify(server.recipe,null,2) : '';
   el('server-warning').hidden=!server_warning;
   el('server-warning').textContent=server_warning ? server_warning+(skills.length?' · You can still import instructions only.':'') : '';
   const placeholder=create('option','Choose a skill'); placeholder.value=''; picker.append(placeholder);
-  result.skills.forEach((skill,index)=>{const existing=Object.hasOwn(registry,skill.name), option=create('option',skill.name+' — '+skill.path+(existing?' · already in registry':'')); option.value=String(index); option.disabled=existing; picker.append(option);});
+  result.skills.forEach((skill,index)=>{const existing=isRegistered(skill.name), option=create('option',skill.name+' — '+skill.path+(existing?' · already in registry':'')); option.value=String(index); option.disabled=existing; picker.append(option);});
   picker.onchange(); el('import-selection').hidden=false;
   return server ? 'Review the Pi install recipe before staging.' : multi ? 'Choose skills to import together.' : skills.length ? 'Choose a skill to import.' : 'No skill instructions found.';
  });
@@ -190,11 +195,11 @@ function setPiOptions(picker,entries) {
  picker.replaceChildren(new Option('Instructions only',''));
  for (const path of entries) picker.append(new Option(path,path));
 }
-function addGroupChoices(skills) {
+function addGroupChoices(skills,isRegistered) {
  for (const skill of skills) {
   const row=create('div',''), label=create('label',''), box=create('input','');
   box.type='checkbox'; box.className='group-choice'; box.value=skill.name;
-  box.disabled=Object.hasOwn(registry,skill.name);
+  box.disabled=isRegistered(skill.name);
   label.append(box,document.createTextNode(' '+skill.name+' — '+skill.path+(box.disabled?' · already in registry':'')));
   row.append(label);
   if (skill.description) row.append(create('p',skill.description));
@@ -236,8 +241,8 @@ el('import').onsubmit=event=>{
    skills.push({name,path,...(pi_entry ? {pi_entry} : {})});
   }
   if (!skills.length) {el('status').textContent='Select at least one skill.'; return;}
-  const {url,commit}=discovery, note=el('import-note').value || null;
-  request('/api/skills/import-group',{url,commit,skills,note},'Import staged for group review.',finishImport);
+  const {url,commit}=discovery, note=el('import-note').value || null, group=el('import-group').value.trim();
+  request('/api/skills/import-group',{url,group,commit,skills,note},'Import staged for group review.',finishImport);
   return;
  }
  const choice=el('skill-choice').value, selected=server || (choice!=='' && discovery?.skills[choice]);
@@ -246,7 +251,7 @@ el('import').onsubmit=event=>{
  }
   const pi_entry=server ? '' : el('pi-entry').value;
 
- request('/api/skills/import',{url:discovery.url,commit:discovery.commit,path:selected.path ?? '.',name:selected.name,server:Boolean(server),note:el('import-note').value || null,...(pi_entry ? {pi_entry} : {})},'Import staged for review.',finishImport);
+ request('/api/skills/import',{url:discovery.url,group:el('import-group').value.trim(),commit:discovery.commit,path:selected.path ?? '.',name:selected.name,server:Boolean(server),note:el('import-note').value || null,...(pi_entry ? {pi_entry} : {})},'Import staged for review.',finishImport);
 };
 function appendValue(panel,label,value) {
  panel.append(create('strong',label),create('pre',value ?? '(none)'));
@@ -326,12 +331,19 @@ function publishFields(draft) {
          ...(draft.pi_hook ? {hook_sha256:draft.pi_hook.sha256} : {}),
          ...(draft.install ? {install_sha256:draft.install.sha256} : {})};
 }
+function groupApi(key) {return '/api/skills/groups/'+key.split('/').map(encodeURIComponent).join('/');}
+function renameButton(key,group) {
+ return iconButton('rename-group','Rename group','edit',()=>{
+  const next=prompt('New group name for '+key+'. Agents see its skills as NAME:skill, so update any saved full names, such as loadSkills.',group)?.trim();
+  if (next && next!==group) request(groupApi(key)+'/rename',{group:next},'Group renamed.');
+ });
+}
 function groupCard(key,members) {
  const card=create('section',''); card.className='skill-group';
  const heading=create('div',''); heading.className='skill-heading';
- const repo=sourceOf(members[0][1]).repo;
- heading.append(create('h2',repo.charAt(0).toUpperCase()+repo.slice(1)),create('span',key));
- const api='/api/skills/groups/'+key.split('/').map(encodeURIComponent).join('/');
+ const group=members[0][0].split(':')[0];
+ heading.append(create('h2',group),create('span',key));
+ const api=groupApi(key);
  const actions=create('div',''); actions.className='skill-actions'; heading.append(actions);
  const applyGroup=(items,action)=>request(api+'/actions',{
   actions:Object.fromEntries(items.map(([name,skill])=>[name,action(skill)])),
@@ -349,7 +361,7 @@ function groupCard(key,members) {
   const select=create('select',''); select.dataset.action='group-listing';
   const option=(value,text)=>{const o=create('option',text); o.value=value; select.append(o); return o;};
   option('all','All skills');
-  for (const [name] of published) option('only:'+name,'Only '+name);
+  for (const [name] of published) option('only:'+name,'Only '+shortName(name));
   if (current==='custom') option('custom','Custom').disabled=true;
   select.value=current;
   select.onchange=()=>{
@@ -359,6 +371,7 @@ function groupCard(key,members) {
   };
   label.append(select); actions.append(label);
  }
+ actions.append(renameButton(key,group));
  actions.append(iconButton('remove-group','Delete group','remove',()=>{
   if (confirm('Permanently delete all '+members.length+' skills in '+key+', including drafts and previous revisions?')) {
    applyGroup(members,skill=>({action:'remove',revision:skill.published?.id ?? null,draft_revision:skill.draft?.id ?? null}));
@@ -373,7 +386,7 @@ function groupCard(key,members) {
    if (!panel.open || panel.childElementCount!==1) return;
    for (const [name,{published,draft}] of drafts) {
     const member=create('details','');
-    member.append(create('summary',name));
+    member.append(create('summary',shortName(name)));
     member.addEventListener('toggle',()=>{
      if (member.open && member.childElementCount===1) review(member,published,draft);
     });
@@ -387,7 +400,7 @@ function groupCard(key,members) {
     if (!panel.open) return;
     const unreviewed=[...panel.querySelectorAll(':scope > details')].flatMap((member,i)=>{
      const [name,{published,draft}]=drafts[i];
-     return (draft.pi_hook || draft.install || published?.install) && member.childElementCount===1 ? [name] : [];
+     return (draft.pi_hook || draft.install || published?.install) && member.childElementCount===1 ? [shortName(name)] : [];
     });
     warning.textContent=unreviewed.length ? 'Open these executable drafts before approving: '+unreviewed.join(', ')+'.' : '';
     if (!unreviewed.length) send('publish');
@@ -437,7 +450,7 @@ function render(skills) {
   const {published:p,draft:d}=skill, revision=p?.id ?? null, draft_revision=d?.id ?? null;
   const card=create('article',''); card.className='skill-row';
   const heading=create('div',''); heading.className='skill-heading';
-  const title=create('h2',name); title.className='skill-name';
+  const title=create('h2',grouped ? shortName(name) : name); title.className='skill-name'; title.title=name;
   const state=create('span',p ? (skill.enabled?'Enabled':'Disabled') : 'Not published'); state.className='skill-state'+(p && skill.enabled?' enabled':'');
   const actions=create('div',''); actions.className='skill-actions'; heading.append(title,state,actions);
   if (p && skill.unlisted) {
@@ -512,6 +525,7 @@ function render(skills) {
    if (skill.previous) button('rollback','Rollback','rollback',()=>{if(confirm('Publish the previous revision of '+name+'?')) apply(name,'rollback',{revision});});
    if (p.source && !d && !grouped) button('check-update','Check for update','update',()=>request(endpoint(name,'check-update'),{revision},'Update staged.'));
   }
+  if (key && !grouped) actions.append(renameButton(key,name.split(':')[0]));
   button('remove','Remove permanently','remove',()=>{if(confirm('Permanently remove '+name+' and all its revisions?')) apply(name,'remove',{revision,draft_revision},reset);});
   (grouped ? cards.get(key) : el('skills')).append(card);
  }

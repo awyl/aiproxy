@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, writeFile, readFile, readdir, rm, symlink, lstat } from
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { resolveSource } from 'skills';
-import { choices, copyGroup, materialize, validateRequest, run } from './helper.mjs';
+import { choices, copyGroup, materialize, pluginName, validateRequest, run } from './helper.mjs';
 
 const commit = 'a'.repeat(40);
 test('reads the published npm/stdio recipe without running it and chooses only advertised instructions', async () => {
@@ -136,6 +136,31 @@ test('copies a group from one checkout and names the member that fails', async (
       assert.throws(()=>validateRequest({...group,skills:bad}));
     }
   } finally {await rm(root,{recursive:true,force:true});}
+});
+
+test('names a repository after its only plugin', async () => {
+  const dir = await mkdtemp(join(tmpdir(),'aiproxy-plugin-'));
+  const at = name => join(dir,'.claude-plugin',name);
+  const marketplace = plugins => writeFile(at('marketplace.json'),JSON.stringify({name:'market',plugins}));
+  try {
+    assert.equal(await pluginName(dir),undefined);
+    await mkdir(join(dir,'.claude-plugin'));
+    await marketplace([{name:'one'},{name:'two'}]);
+    assert.equal(await pluginName(dir),undefined);
+    await marketplace([{name:'one'}]);
+    assert.equal(await pluginName(dir),'one');
+    await writeFile(at('plugin.json'),'{broken');
+    assert.equal(await pluginName(dir),'one');
+    await writeFile(at('plugin.json'),JSON.stringify({name:'gamedev'}));
+    assert.equal(await pluginName(dir),'gamedev');
+    for (const name of [7,'','x'.repeat(129)]) {
+      await writeFile(at('plugin.json'),JSON.stringify({name}));
+      assert.equal(await pluginName(dir),'one');
+    }
+    await rm(at('plugin.json')); await rm(at('marketplace.json'));
+    await symlink('/etc/passwd',at('plugin.json'));
+    assert.equal(await pluginName(dir),undefined);
+  } finally { await rm(dir,{recursive:true,force:true}); }
 });
 
 test('file count limit includes files in nested directories', async () => {

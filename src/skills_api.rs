@@ -35,6 +35,10 @@ pub(crate) fn router(
             "/api/skills/groups/{owner}/{repo}/actions",
             post(apply_group),
         )
+        .route(
+            "/api/skills/groups/{owner}/{repo}/rename",
+            post(rename_group),
+        )
         .route("/api/skills/{name}/check-update", post(check_update))
         .layer(Extension(github))
         .layer(Extension(draft_tokens))
@@ -90,12 +94,16 @@ impl IntoResponse for ApiError {
     }
 }
 
-use crate::skills_github::{Github, ImportError, Imported, MAX_IMPORT, selected_source};
+use crate::skill_names::{self, split, valid_group};
+use crate::skills_github::{
+    Github, ImportError, Imported, MAX_IMPORT, repository, selected_source,
+};
 use serde::Deserialize;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ImportRequest {
     url: String,
+    group: String,
     commit: String,
     path: String,
     name: String,
@@ -120,50 +128,129 @@ impl From<ImportError> for ApiError {
         Self(status, error.to_string())
     }
 }
-async fn stage(
-    store: Arc<SkillsStore>,
-    imported: Imported,
-    base: Option<u64>,
-    note: Option<String>,
-) -> Result<Json<AdminSnapshot>, ApiError> {
-    let result = tokio::task::spawn_blocking(move || {
-        store.stage_import_with_recipe(
-            &imported.name,
-            imported.files,
-            imported.source,
-            base,
-            note,
-            imported.install,
-        )
-    })
-    .await
-    .map_err(|_| {
-        ApiError(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "skill write failed".into(),
-        )
-    })?;
-    Ok(Json(result?))
-}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DiscoverRequest {
     url: String,
 }
+#[derive(serde::Serialize)]
+struct Discovered {
+    group: String,
+    group_locked: bool,
+    #[serde(flatten)]
+    found: crate::skills_github::Discovery,
+}
 async fn discover(
+    State(store): State<Arc<SkillsStore>>,
     Extension(github): Extension<Github>,
     Json(req): Json<DiscoverRequest>,
-) -> Result<Json<crate::skills_github::Discovery>, ApiError> {
-    Ok(Json(github.discover(&req.url).await?))
+) -> Result<Json<Discovered>, ApiError> {
+    let found = github.discover(&req.url).await?;
+    let source = repository(&req.url)?;
+    let existing = group_of(&store.admin_snapshot(), &source.owner, &source.repo);
+    Ok(Json(Discovered {
+        group_locked: existing.is_some(),
+        group: existing
+            .unwrap_or_else(|| skill_names::default_group(found.plugin.as_deref(), &source.repo)),
+        found,
+    }))
+}
+
+fn group_of(state: &AdminSnapshot, owner: &str, repo: &str) -> Option<String> {
+    group_members(state, owner, repo).find_map(|(key, _)| split(key).0.map(String::from))
+}
+
+/// The other repository that already uses this group name.
+fn group_owner(state: &AdminSnapshot, group: &str, owner: &str, repo: &str) -> Option<String> {
+    let this = (owner.to_ascii_lowercase(), repo.to_ascii_lowercase());
+    state
+        .skills
+        .iter()
+        .filter(|(key, _)| split(key).0 == Some(group))
+        .filter_map(|(_, skill)| skill_names::repository(skill))
+        .find(|other| *other != this)
+        .map(|(owner, repo)| format!("{owner}/{repo}"))
+}
+
+fn check_group_name(
+    state: &AdminSnapshot,
+    group: &str,
+    owner: &str,
+    repo: &str,
+) -> Result<(), ApiError> {
+    if !valid_group(group) {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "Group names use lowercase letters, digits and single hyphens, up to 64 characters. \"local\" is reserved.".into(),
+        ));
+    }
+    if let Some(other) = group_owner(state, group, owner, repo) {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            format!("Group {group} belongs to {other}. Choose another name."),
+        ));
+    }
+    Ok(())
+}
+
+/// One repository has one group, and one group has one repository.
+fn check_import_group(
+    state: &AdminSnapshot,
+    group: &str,
+    owner: &str,
+    repo: &str,
+) -> Result<(), ApiError> {
+    check_group_name(state, group, owner, repo)?;
+    match group_of(state, owner, repo) {
+        Some(existing) if existing != group => Err(ApiError(
+            StatusCode::CONFLICT,
+            format!("{owner}/{repo} already uses the group {existing}. Rename that group instead."),
+        )),
+        _ => Ok(()),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RenameRequest {
+    group: String,
+}
+async fn rename_group(
+    State(store): State<Arc<SkillsStore>>,
+    Path((owner, repo)): Path<(String, String)>,
+    Json(RenameRequest { group }): Json<RenameRequest>,
+) -> Result<Json<AdminSnapshot>, ApiError> {
+    check_group_name(&store.admin_snapshot(), &group, &owner, &repo)?;
+    Ok(Json(
+        group_write(store, move |state| {
+            if group_owner(state, &group, &owner, &repo).is_some() {
+                return Err(SkillsError::Conflict);
+            }
+            let keys = group_members(state, &owner, &repo)
+                .map(|(key, _)| key.clone())
+                .collect::<Vec<_>>();
+            if keys.is_empty() {
+                return Err(SkillsError::Unavailable);
+            }
+            for key in keys {
+                let skill = state.skills.remove(&key).unwrap();
+                state
+                    .skills
+                    .insert(format!("{group}:{}", split(&key).1), skill);
+            }
+            Ok(true)
+        })
+        .await?,
+    ))
 }
 fn refuse_existing<'a>(
-    store: &SkillsStore,
+    state: &AdminSnapshot,
+    group: &str,
     names: impl Iterator<Item = &'a String>,
 ) -> Result<(), ApiError> {
-    let state = store.admin_snapshot();
     let existing = names
-        .filter(|name| state.skills.contains_key(*name))
-        .map(String::as_str)
+        .map(|name| format!("{group}:{name}"))
+        .filter(|key| state.skills.contains_key(key))
         .collect::<Vec<_>>();
     if existing.is_empty() {
         return Ok(());
@@ -181,7 +268,10 @@ async fn import(
     Extension(github): Extension<Github>,
     Json(req): Json<ImportRequest>,
 ) -> Result<Json<AdminSnapshot>, ApiError> {
-    refuse_existing(&store, std::iter::once(&req.name))?;
+    let source = repository(&req.url)?;
+    let before = store.admin_snapshot();
+    check_import_group(&before, &req.group, &source.owner, &source.repo)?;
+    refuse_existing(&before, &req.group, std::iter::once(&req.name))?;
     let imported = github
         .import(
             &req.url,
@@ -192,7 +282,37 @@ async fn import(
             req.server,
         )
         .await?;
-    stage(store, imported, None, req.note).await
+    stage_new(store, vec![imported], req.group, req.note).await
+}
+async fn stage_new(
+    store: Arc<SkillsStore>,
+    imported: Vec<Imported>,
+    group: String,
+    note: Option<String>,
+) -> Result<Json<AdminSnapshot>, ApiError> {
+    let staged = group_write(store, move |state| {
+        for skill in imported {
+            let key = format!("{group}:{}", skill.name);
+            let (owner, repo) = (&skill.source.owner, &skill.source.repo);
+            if state.skills.contains_key(&key)
+                || check_import_group(state, &group, owner, repo).is_err()
+            {
+                return Err(SkillsError::Conflict);
+            }
+            SkillsStore::stage_import_to(
+                state,
+                &key,
+                skill.files,
+                skill.source,
+                None,
+                note.clone(),
+                skill.install,
+            )?;
+        }
+        SkillsStore::advance(state)?;
+        Ok(true)
+    });
+    Ok(Json(staged.await?))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -206,6 +326,7 @@ struct Selection {
 #[serde(deny_unknown_fields)]
 struct GroupImport {
     url: String,
+    group: String,
     commit: String,
     skills: Vec<Selection>,
     note: Option<String>,
@@ -254,7 +375,10 @@ async fn import_group(
     if !req.skills.iter().all(|s| distinct.insert(&s.name)) {
         return Err(ImportError::Invalid("Choose only one folder for each skill name.").into());
     }
-    refuse_existing(&store, req.skills.iter().map(|s| &s.name))?;
+    let source = repository(&req.url)?;
+    let before = store.admin_snapshot();
+    check_import_group(&before, &req.group, &source.owner, &source.repo)?;
+    refuse_existing(&before, &req.group, req.skills.iter().map(|s| &s.name))?;
     let members = req
         .skills
         .into_iter()
@@ -271,27 +395,7 @@ async fn import_group(
         })
         .collect::<Result<Vec<_>, ImportError>>()?;
     let imported = github.copy_group(members, false).await?;
-    Ok(Json(
-        group_write(store, move |state| {
-            for skill in imported {
-                if state.skills.contains_key(&skill.name) {
-                    return Err(SkillsError::Conflict);
-                }
-                SkillsStore::stage_import_to(
-                    state,
-                    &skill.name,
-                    skill.files,
-                    skill.source,
-                    None,
-                    req.note.clone(),
-                    skill.install,
-                )?;
-            }
-            SkillsStore::advance(state)?;
-            Ok(true)
-        })
-        .await?,
-    ))
+    stage_new(store, imported, req.group, req.note).await
 }
 
 fn same_contents(published: &crate::skills::Snapshot, imported: &Imported) -> bool {
@@ -343,14 +447,15 @@ async fn check_group(
     for (name, skill) in &members {
         let published = skill.published.as_ref().unwrap();
         expected.insert((*name).clone(), published.id);
-        sources.push((published.source.clone().unwrap(), (*name).clone()));
+        // The importer compares this name with the one in SKILL.md, which has no group.
+        sources.push((published.source.clone().unwrap(), split(name).1.to_string()));
     }
     let imported = github.copy_group(sources, true).await?;
     let mut changed = Vec::new();
-    for ((_, skill), imported) in members.iter().zip(imported) {
+    for ((name, skill), imported) in members.iter().zip(imported) {
         let published = skill.published.as_ref().unwrap();
         if !same_contents(published, &imported) {
-            changed.push((published.id, imported));
+            changed.push(((*name).clone(), published.id, imported));
         }
     }
     let unchanged = changed.is_empty();
@@ -368,10 +473,10 @@ async fn check_group(
         if actual != expected {
             return Err(SkillsError::Conflict);
         }
-        for (base, skill) in changed {
+        for (name, base, skill) in changed {
             SkillsStore::stage_import_to(
                 state,
-                &skill.name,
+                &name,
                 skill.files,
                 skill.source,
                 Some(base),
@@ -462,10 +567,7 @@ async fn check_update(
         )
         .into());
     }
-    let imported = github.fetch(source, &name).await?;
-    if name != imported.name {
-        return Err(ImportError::Invalid("upstream changed the skill name").into());
-    }
+    let imported = github.fetch(source, split(&name).1).await?;
     if same_contents(published, &imported) {
         let now = store.admin_snapshot();
         if now.skills.get(&name).is_none_or(|s| {
@@ -477,7 +579,18 @@ async fn check_update(
             Json(json!({"skills":now.skills,"message":"No skill changes."})).into_response(),
         );
     }
-    Ok(stage(store, imported, Some(req.revision), None)
-        .await?
-        .into_response())
+    let staged = group_write(store, move |state| {
+        SkillsStore::stage_import_to(
+            state,
+            &name,
+            imported.files,
+            imported.source,
+            Some(req.revision),
+            None,
+            imported.install,
+        )?;
+        SkillsStore::advance(state)?;
+        Ok(true)
+    });
+    Ok(Json(staged.await?).into_response())
 }

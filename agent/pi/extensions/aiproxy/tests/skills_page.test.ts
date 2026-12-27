@@ -49,7 +49,7 @@ it('discovers repository skills, selects a folder and imports the pinned revisio
  const commit='a'.repeat(40);
  const dom=new JSDOM(page,{url:'https://proxy.test/skills',runScripts:'dangerously',beforeParse(w){w.fetch=(async(url:string,init?:RequestInit)=>{
   if(init?.method==='POST') calls.push({url,body:JSON.parse(init.body as string)});
-  if(url.endsWith('/discover')) return Response.json({commit,skills:[
+  if(url.endsWith('/discover')) return Response.json({commit,group:'my-repo',group_locked:false,skills:[
    {name:'example',description:'First skill',path:'skills/example'},
    {name:'example',description:'Alternate folder',path:'plugin/skills/example',pi_entries:['pi/extension.ts']},
   ]});
@@ -67,11 +67,14 @@ it('discovers repository skills, selects a folder and imports the pinned revisio
   expect(picker.textContent).toContain('plugin/skills/example');
   picker.value='1'; picker.dispatchEvent(new dom.window.Event('change'));
   expect(document.getElementById('skill-description')?.textContent).toBe('Alternate folder');
+  const group=document.getElementById('import-group') as HTMLInputElement;
+  expect([group.value,group.readOnly]).toEqual(['my-repo',false]);
+  group.value='renamed';
   (document.getElementById('import-note') as HTMLTextAreaElement).value='Ask before installing tools';
   document.getElementById('import')!.dispatchEvent(new dom.window.Event('submit',{cancelable:true})); await settle();
   expect(calls).toEqual([
    {url:'/api/skills/discover',body:{url:'https://github.com/test/repo'}},
-   {url:'/api/skills/import',body:{url:'https://github.com/test/repo',commit,path:'plugin/skills/example',name:'example',server:false,note:'Ask before installing tools'}},
+   {url:'/api/skills/import',body:{url:'https://github.com/test/repo',commit,group:'renamed',path:'plugin/skills/example',name:'example',server:false,note:'Ask before installing tools'}},
   ]);
  } finally {dom.window.close();}
 });
@@ -81,8 +84,8 @@ it('skips skills that are already in the registry when selecting all', async () 
  const old={published:{id:1,files:{}}};
  const dom=new JSDOM(page,{url:'https://proxy.test/skills',runScripts:'dangerously',beforeParse(w){
   w.fetch=(async(path:string)=>Response.json(path.endsWith('/discover')
-   ? {commit:'a'.repeat(40),skills:['old','new'].map(name=>({name,path:'skills/'+name}))}
-   : {skills:{old}})) as typeof w.fetch;
+   ? {commit:'a'.repeat(40),group:'g',group_locked:true,skills:['old','new'].map(name=>({name,path:'skills/'+name}))}
+   : {skills:{'g:old':old,'h:new':old}})) as typeof w.fetch;
  }});
  try {
   const doc=dom.window.document;
@@ -93,6 +96,7 @@ it('skips skills that are already in the registry when selecting all', async () 
   doc.getElementById('select-all-skills')!.click();
   const boxes=[...doc.querySelectorAll<HTMLInputElement>('.group-choice')];
   expect(boxes.map(box=>[box.value,box.disabled,box.checked])).toEqual([['old',true,false],['new',false,true]]);
+  expect((doc.getElementById('import-group') as HTMLInputElement).readOnly).toBe(true);
   expect(boxes[0]!.closest('label')!.textContent).toContain('already in registry');
  } finally {dom.window.close();}
 });
@@ -111,7 +115,7 @@ it.each([false,true])('imports members with hooks only on explicit opt-in (%s)',
  const dom=new JSDOM(page,{url:'https://proxy.test/skills',runScripts:'dangerously',beforeParse(w){
   w.fetch=(async(path:string,init?:RequestInit)=>{
    if(init?.method==='POST') calls.push({url:path,body:JSON.parse(String(init.body))});
-   if(path.endsWith('/discover')) return Response.json({commit,skills:names.map(name=>({name,path:'skills/'+name,pi_entries:[entry]}))});
+   if(path.endsWith('/discover')) return Response.json({commit,group:'superpowers',group_locked:false,skills:names.map(name=>({name,path:'skills/'+name,pi_entries:[entry]}))});
    return Response.json({skills:path.endsWith('/import-group') ? skills : {}});
   }) as typeof w.fetch;
  }});
@@ -126,7 +130,7 @@ it.each([false,true])('imports members with hooks only on explicit opt-in (%s)',
   if (withHook) doc.querySelector<HTMLSelectElement>('select[aria-label="Pi extension for using-superpowers"]')!.value=entry;
   doc.getElementById('import')!.dispatchEvent(new dom.window.Event('submit',{cancelable:true}));
   await settle();
-  expect(calls[1]).toEqual({url:'/api/skills/import-group',body:{url,commit,note:null,skills:names.map((name,i)=>({
+  expect(calls[1]).toEqual({url:'/api/skills/import-group',body:{url,commit,group:'superpowers',note:null,skills:names.map((name,i)=>({
    name,path:'skills/'+name,...(withHook && i===0 ? {pi_entry:entry} : {}),
   }))}});
   expect(doc.querySelectorAll('.skill-group .skill-row')).toHaveLength(2);
@@ -191,6 +195,40 @@ it('collapses group members and applies group controls without opening the list'
  } finally {dom.window.close();}
 });
 
+it('shows short names inside a named group and renames it', async () => {
+ const page=readFileSync(new URL('../../../../../src/skills_page.html',import.meta.url),'utf8');
+ const member=(repo:string)=>({enabled:true,published:{id:1,source:{owner:'o',repo},files:{}}});
+ const skills={'gamedev:rpg':member('pack'),'gamedev:router':member('pack'),'solo:tool':member('solo'),mine:{enabled:true,published:{id:1,files:{}}}};
+ const calls:unknown[]=[];
+ let answer:string|null=null;
+ const dom=new JSDOM(page,{url:'https://proxy.test/skills',runScripts:'dangerously',beforeParse(w){
+  w.prompt=()=>answer;
+  w.fetch=(async(path:string,init?:RequestInit)=>{
+   if(init?.method==='POST') calls.push({path,body:JSON.parse(String(init.body))});
+   return Response.json({skills});
+  }) as typeof w.fetch;
+ }});
+ try {
+  const d=dom.window.document, settle=()=>new Promise(r=>setTimeout(r,0));
+  await settle();
+  expect(d.querySelector('.skill-group h2')!.textContent).toBe('gamedev');
+  const names=[...d.querySelectorAll<HTMLElement>('.skill-name')];
+  expect(names.map(n=>[n.textContent,n.title])).toEqual([['rpg','gamedev:rpg'],['router','gamedev:router'],['solo:tool','solo:tool'],['mine','mine']]);
+  expect([...d.querySelectorAll('[data-action=group-listing] option')].map(o=>o.textContent)).toEqual(['All skills','Only rpg','Only router']);
+  const buttons=()=>[...d.querySelectorAll<HTMLButtonElement>('[data-action=rename-group]')];
+  expect(buttons()).toHaveLength(2);
+  buttons()[0].click(); await settle();
+  answer='gamedev'; buttons()[0].click(); await settle();
+  expect(calls).toEqual([]);
+  answer='games'; buttons()[0].click(); await settle();
+  answer='tools'; buttons()[1].click(); await settle();
+  expect(calls).toEqual([
+   {path:'/api/skills/groups/o/pack/rename',body:{group:'games'}},
+   {path:'/api/skills/groups/o/solo/rename',body:{group:'tools'}},
+  ]);
+ } finally {dom.window.close();}
+});
+
 it('chooses which skills of a group agents see', async () => {
  const page=readFileSync(new URL('../../../../../src/skills_page.html',import.meta.url),'utf8');
  const source={owner:'gamedev-skills',repo:'pack'};
@@ -247,7 +285,7 @@ it.each([true,false])('uses a supported server first (%s) or explains the instru
  const calls:unknown[]=[];
  const dom=new JSDOM(page,{url:'https://proxy.test/skills',runScripts:'dangerously',beforeParse(w){
   w.fetch=(async(path:string,init?:RequestInit)=>{
-   if(path.endsWith('/discover')) return Response.json({commit,skills:[{name:'fixture',path:'skills/fixture'}],
+   if(path.endsWith('/discover')) return Response.json({commit,group:'repo',group_locked:false,skills:[{name:'fixture',path:'skills/fixture'}],
      ...(available?{server}:{server_warning:'Could not use server.json: unsupported transport'})});
    if(path.endsWith('/import')) calls.push(JSON.parse(String(init?.body)));
    return Response.json({skills:{}});
@@ -265,7 +303,7 @@ it.each([true,false])('uses a supported server first (%s) or explains the instru
    picker.value='0';
   }
   d.getElementById('import')!.dispatchEvent(new dom.window.Event('submit',{cancelable:true})); await settle();
-  expect(calls).toEqual([{url,commit,path:'skills/fixture',name:'fixture',note:null,server:available}]);
+  expect(calls).toEqual([{url,commit,group:'repo',path:'skills/fixture',name:'fixture',note:null,server:available}]);
  } finally {dom.window.close();}
 });
 
