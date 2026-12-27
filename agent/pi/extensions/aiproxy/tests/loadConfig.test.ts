@@ -231,13 +231,13 @@ it("forbids gateway token envs as MCP upstream mappings and skips gateway-token 
 });
 
 it("takes startup skill names and code trust only from the global file", async () => {
-  writeGlobal({baseUrl:"http://host.containers.internal:9999/v1",loadSkills:"using-superpowers, ponytail,ponyTail,ponytail,, i-have-adhd",installSkills:"fixture, fixture, OTHER, another"});
+  writeGlobal({baseUrl:"http://host.containers.internal:9999/v1",loadSkills:"using-superpowers, ponytail,ponyTail,ponytail,, i-have-adhd,superpowers:brainstorming,a:b:c",installSkills:"fixture, fixture, OTHER, another"});
   writeProject({baseUrl:"https://project.test/v1",loadSkills:"project-skill",installSkills:"project-install"});
   expect(await load()).toMatchObject({
     base:"https://project.test/v1",
     trustedSkillOrigin:"http://host.containers.internal:9999",
     trustedInstallBase:"http://host.containers.internal:9999/v1",
-    loadSkills:["using-superpowers","ponytail","i-have-adhd"],
+    loadSkills:["using-superpowers","ponytail","i-have-adhd","superpowers:brainstorming"],
      installSkills:["fixture","another"],
   });
 });

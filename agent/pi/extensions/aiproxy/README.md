@@ -46,7 +46,8 @@ its connection settings from its **own per-machine config file**
   through). Either startup skill list adds the `skills` backend automatically.
 - `loadSkills` (optional, global only) → comma-separated skill names to load
   during session startup, e.g. `"using-superpowers,ponytail,i-have-adhd"`.
-  Includes the `skills` backend automatically.
+  Includes the `skills` backend automatically. Use the full name, such as
+  `superpowers:brainstorming`, when several groups have a skill with that name.
 - `installSkills` (optional, global only) → comma-separated skill names to
   install and load during startup. Runs first and wins over `loadSkills`
   for duplicate names.

@@ -46,5 +46,8 @@ it("serializes real npm installs, skips lifecycle scripts, repairs corruption, a
     expect(confirm).toHaveBeenCalledTimes(1);
     const changed = await run(["changed"], vi.fn(async () => true));
     expect(changed.mcp?.args).toEqual(["changed"]);
+    const grouped = await ensureSkillInstall("https://proxy.test", "g:fixture", approved(recipe), confirm,
+      AbortSignal.timeout(20_000), { root: join(root, "installs"), fetchTarball });
+    expect(grouped.packageDir).toContain("/g+fixture/");
   } finally { await rm(root, {recursive:true,force:true}); }
 }, 30_000);

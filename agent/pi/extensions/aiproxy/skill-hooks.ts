@@ -10,9 +10,17 @@ const MAX_FILE = 512 * 1024;
 const MAX_BUNDLE = 4 * 1024 * 1024;
 type File = { path: string; data: string };
 type Bundle = { entry: string; skill_path: string; sha256: string; files: File[] };
-export type LoadedSkill = { name: string; revision: number; content: string; note?: string | null; pi_hook?: unknown };
+export type LoadedSkill = { name: string; revision: number; content: string; note?: string | null; group_note?: string; pi_hook?: unknown };
 
-export const validSkillName = (name: string) => name.length <= 64 && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name);
+/** A skill name, or group:name. */
+export const validSkillName = (name: string) => {
+  const parts = name.split(":");
+  return parts.length <= 2 && parts.every(part => part.length <= 64 && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(part));
+};
+
+/** Whether a reply's full name answers a request that may have used the short name. */
+export const matchesSkillName = (requested: string, full: string) =>
+  full === requested || (!requested.includes(":") && full.endsWith(":" + requested));
 
 export function skillOrigin(raw: string | undefined): string | undefined {
   try {
@@ -26,9 +34,10 @@ export function skillOrigin(raw: string | undefined): string | undefined {
 export function decodeSkill(text: string, expected: string): LoadedSkill {
   if (text.length > 8 * 1024 * 1024) throw new Error("Skill response is too large");
   const value = JSON.parse(text);
-  if (!value || typeof value !== "object" || !validSkillName(expected) || value.name !== expected ||
+  if (!value || typeof value !== "object" || typeof value.name !== "string" ||
+      !validSkillName(expected) || !validSkillName(value.name) || !matchesSkillName(expected, value.name) ||
       !Number.isSafeInteger(value.revision) || value.revision < 1 || typeof value.content !== "string" ||
-      (value.note != null && typeof value.note !== "string")) {
+      [value.note, value.group_note].some(note => note != null && typeof note !== "string")) {
     throw new Error("Invalid skill response");
   }
   return value;

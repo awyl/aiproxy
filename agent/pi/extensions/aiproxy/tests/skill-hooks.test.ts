@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { it, expect, vi } from "vitest";
-import { createSkillHookActivator, type LoadedSkill } from "../skill-hooks.ts";
+import { createSkillHookActivator, decodeSkill, type LoadedSkill } from "../skill-hooks.ts";
 
 function skill(code: string, revision = 3): LoadedSkill {
   const content = "A real approved skill";
@@ -29,6 +29,16 @@ function session() {
     },
   };
 }
+
+it("accepts the full name of the requested skill and nothing else", () => {
+  const reply = (name: string) => JSON.stringify({ name, revision: 1, content: "text" });
+  for (const [asked, got] of [["x", "x"], ["x", "g:x"], ["g:x", "g:x"]]) {
+    expect(decodeSkill(reply(got), asked).name).toBe(got);
+  }
+  for (const [asked, got] of [["x", "g:y"], ["x", "g:my-x"], ["g:x", "h:x"], ["g:x", "x"], ["x", "../a:x"], ["x", "a:b:x"], ["a:b:c", "a:b:c"]]) {
+    expect(() => decodeSkill(reply(got), asked), asked + " " + got).toThrow("Invalid skill response");
+  }
+});
 
 it("shares the import and an in-flight initializer between overlapping loads", async () => {
   const s = session(), fresh = session();

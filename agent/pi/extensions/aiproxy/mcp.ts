@@ -344,7 +344,7 @@ export async function registerMcpTools(
             };
             const localTools = tools.map(t => ({
               ...mcpTool(caller, t as McpToolDef, aliases.get(t.name)!, redact),
-              ...(deferred && { exposure: "deferred" as const, namespace: { name, description: `Local tools for ${name}` } }),
+              ...(deferred && { exposure: "deferred" as const, namespace: { name: name.replace(":", "-"), description: `Local tools for ${name}` } }),
             }));
             local.disconnected.throwIfAborted();
             local.disconnected.addEventListener("abort", deactivate, { once: true });
@@ -384,7 +384,7 @@ export async function registerMcpTools(
           const install = installNames.has(name);
           try {
             const { skill, hook } = await loadSkill(name, ctx, AbortSignal.timeout(5000), event, install);
-            if (!hook) startupInstructions.set(name, [skill.content, skill.note].filter(Boolean).join("\n\n"));
+            if (!hook) startupInstructions.set(skill.name, [skill.content, skill.note, skill.group_note].filter(Boolean).join("\n\n"));
           } catch (error) {
             const message = `[aiproxy] ${install ? "installSkills" : "loadSkills"}: ${name}: ${safeError(error, redact)}`;
             if (ctx.hasUI) ctx.ui.notify(message, "warning");

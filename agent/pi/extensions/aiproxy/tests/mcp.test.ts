@@ -400,6 +400,31 @@ it("starts configured skills in order and activates downloaded code only once ac
   await find("session_shutdown")();
 });
 
+it("treats a short and a full name as one skill", async () => {
+  const {createHash}=await import("node:crypto");
+  const pi=stubPi(), record=vi.fn();
+  const code=Buffer.from("export default pi=>pi.record()").toString("base64"), content="Hooked";
+  const files=[{path:"SKILL.md",data:Buffer.from(content).toString("base64")},{path:"hook.ts",data:code}];
+  const sha256=createHash("sha256").update(files.map(f=>f.path+"\0"+f.data+"\n").join("")).digest("hex");
+  const callTool=vi.fn(async({arguments:args}:{arguments?:Record<string,unknown>})=>{
+    const name="g:"+String(args!.name).split(":").pop();
+    const skill=name==="g:hooked"
+      ? {name,revision:1,content,pi_hook:{entry:"hook.ts",skill_path:"SKILL.md",sha256,files}}
+      : {name,revision:1,content:"Plain text",note:"A note",group_note:"About group g"};
+    return {content:[{type:"text",text:JSON.stringify(skill)}]};
+  });
+  const client={...stubClient([{name:"skills__load_skill",inputSchema:{properties:{include_pi_hook:{}}}}]),callTool};
+  await registerMcpTools({...pi,record} as never,{base:"https://proxy.test/v1",apiKey:"",trustedSkillOrigin:"https://proxy.test",
+    loadSkills:["hooked","g:hooked","plain","g:plain"]},async()=>client as never);
+  const find=(event:string)=>pi.on.mock.calls.find(([name])=>name===event)?.[1];
+  const notify=vi.fn();
+  await find("session_start")({type:"session_start",reason:"startup"},{hasUI:true,ui:{notify}});
+  expect(notify).not.toHaveBeenCalled();
+  expect(record).toHaveBeenCalledTimes(1);
+  expect(await find("before_agent_start")({systemPrompt:"base"})).toEqual({systemPrompt:"base\n\nPlain text\n\nA note\n\nAbout group g"});
+  await find("session_shutdown")();
+});
+
 it("does not ask an older proxy for hooks and strips unsolicited code from untrusted responses", async () => {
   const pi=stubPi(), toolName="skills__load_skill";
   const response={name:"example",revision:1,content:"instructions",pi_hook:{entry:"should never run"}};
@@ -520,7 +545,7 @@ it.each(["normal","hook-collision","prefix-collision","large"])("exposes compact
     close.mockImplementation(async()=>{ closed=true; disconnect.abort(); });
     const getActiveTools=()=>[...active];
     const setActiveTools=(names:string[])=>{active.clear(); for(const name of names) active.add(name);};
-    const name="fixture";
+    const name=large ? "g:fixture" : "fixture";
     const content="Fixture";
     const entry=`export default pi => {
       pi.on("session_start",()=>pi.record(pi.getAllTools().some(tool=>tool.name===${JSON.stringify(alias)})));
@@ -549,6 +574,7 @@ it.each(["normal","hook-collision","prefix-collision","large"])("exposes compact
         expect(active.has(alias)).toBe(!large);
         if (large) {
           expect(active.has("tool_search")).toBe(true);
+          expect(registered?.namespace?.name).toBe("g-fixture");
           expect(tools.filter(tool=>tool.exposure==="deferred")).toHaveLength(274);
           expect(tools.every(tool=>tool.name.length<=64)).toBe(true);
         }

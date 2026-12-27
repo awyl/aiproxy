@@ -137,7 +137,7 @@ export async function ensureSkillInstall(
   if (skillOrigin(origin) !== origin || !validSkillName(name)) throw new Error("Invalid Pi install source");
   const approval = checkedInstall(raw);
   const { recipe, sha256 } = approval;
-  const base = join(root, hash(origin), name);
+  const base = join(root, hash(origin), name.replace(":", "+"));
   await mkdir(base, { recursive: true, mode: 0o700 });
   const lock = await open(join(base, "install.lock"), "a+", 0o600);
   try {
