@@ -109,6 +109,9 @@ impl Snapshot {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Skill {
     pub enabled: bool,
+    /// Left out of the catalog, but still loadable by name while enabled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unlisted: bool,
     pub draft: Option<Snapshot>,
     pub published: Option<Snapshot>,
     pub previous: Option<Snapshot>,
@@ -123,7 +126,9 @@ pub struct AdminSnapshot {
 pub struct CatalogEntry {
     pub name: String,
     pub description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub license: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub compatibility: Option<String>,
     pub revision: u64,
 }
@@ -194,6 +199,10 @@ pub enum Action {
         revision: u64,
         enabled: bool,
     },
+    SetListed {
+        revision: u64,
+        listed: bool,
+    },
     Rollback {
         revision: u64,
     },
@@ -247,13 +256,18 @@ impl SkillsStore {
     pub fn admin_snapshot(&self) -> AdminSnapshot {
         self.state.lock().unwrap().clone()
     }
-    pub fn catalog(&self) -> Vec<CatalogEntry> {
+    /// Enabled skills agents should see, or every enabled skill of one group.
+    pub fn catalog(&self, group: Option<&str>) -> Vec<CatalogEntry> {
         self.state
             .lock()
             .unwrap()
             .skills
-            .values()
-            .filter_map(|s| {
+            .iter()
+            .filter(|(key, s)| match group {
+                None => !s.unlisted,
+                Some(group) => key.split_once(':').is_some_and(|(g, _)| g == group),
+            })
+            .filter_map(|(_, s)| {
                 let p = s.published.as_ref().filter(|_| s.enabled)?;
                 let Metadata {
                     name,
@@ -442,6 +456,10 @@ impl SkillsStore {
             Action::SetEnabled { revision, enabled } => {
                 check(Some(revision), published)?;
                 skill.enabled = enabled;
+            }
+            Action::SetListed { revision, listed } => {
+                check(Some(revision), published)?;
+                skill.unlisted = !listed;
             }
             Action::Rollback { revision } => {
                 check(Some(revision), published)?;

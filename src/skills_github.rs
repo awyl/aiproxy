@@ -595,6 +595,22 @@ if(input.action==='discover'){
                 .unwrap();
             assert!(store.load(name).is_ok());
         }
+        let list_only = |names: &[(&str, bool)]| {
+            let actions = names
+                .iter()
+                .map(|(name, listed)| {
+                    let action = json!({"action":"set_listed","revision":2,"listed":listed});
+                    (name.to_string(), action)
+                })
+                .collect::<serde_json::Map<_, _>>();
+            json!({"actions":actions})
+        };
+        let actions = "/api/skills/groups/test/repo/actions";
+        let mixed = list_only(&[("example", true), ("second", false)]);
+        assert_eq!(request(&app, actions, mixed).await.0, 200);
+        assert_eq!(store.catalog(None).len(), 1);
+        let partial = list_only(&[("second", true)]);
+        assert_eq!(request(&app, actions, partial).await.0, 409);
         // A name clash is reported by name before anything is downloaded.
         std::fs::remove_file(&request_path).unwrap();
         let (status, body) = request(&app, "/api/skills/import-group", import).await;

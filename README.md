@@ -590,7 +590,14 @@ selection at the exact commit found by discovery. Review, publish, then enable.
 Skills already in the registry are marked and cannot be selected again. A group
 import, update or action takes one revision number, shared by its skills.
 Repository groups collapse to one card with bulk enable, disable, and delete
-controls. Each skill keeps its own load name. Group update checks review changed
+controls. Each skill keeps its own load name.
+
+**Agents see** on a group card chooses which of its skills agents find in their
+skill list: all of them, or only one, such as an entry skill that names the
+others. Unlisted skills use no space in the agent's context and still load by
+name. This is not access control: **Disable** a skill to block it.
+
+Group update checks review changed
 members together at one commit without adding new upstream skills.
 
 Imports default to **Instructions only**. If you explicitly choose a declared

@@ -407,7 +407,9 @@ async fn apply_group(
             let action = req.actions.values().next().ok_or(SkillsError::Conflict)?;
             let eligible: fn(&crate::skills::Skill) -> bool = match action {
                 Action::Publish { .. } | Action::Reject { .. } => |skill| skill.draft.is_some(),
-                Action::SetEnabled { .. } => |skill| skill.published.is_some(),
+                Action::SetEnabled { .. } | Action::SetListed { .. } => {
+                    |skill| skill.published.is_some()
+                }
                 Action::Remove { .. } => |_| true,
                 _ => return Err(SkillsError::Invalid("Unsupported group action.")),
             };

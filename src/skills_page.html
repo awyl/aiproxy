@@ -22,6 +22,8 @@ button:disabled{opacity:.5;cursor:default}
 .skill-group-members>summary{cursor:pointer;color:#475569}
 .skill-group-members>.skill-row:last-child{border-bottom:0}
 .group-choice{display:inline-block;width:auto;padding:0;margin-right:.35rem}
+.group-listing{display:inline-flex;align-items:center;gap:.35rem;margin:0;font-weight:400;color:#475569}
+.group-listing select{width:auto;max-width:14rem;padding:.25rem .4rem}
 #group-choices p{margin:.2rem 0;color:#64748b;font-size:.85rem}
 .skill-row{padding:1rem 0;border-bottom:1px solid #e5e7eb}
 .skill-heading{display:flex;align-items:center;gap:.65rem;min-width:0}
@@ -73,6 +75,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}code{overflow-wrap:anywhere}
 <label for="import-note">Note to agents</label><textarea id="import-note" rows="3" placeholder="Local setup or extra guidance (optional)"></textarea>
 <div class="form-actions"><button class="primary" id="stage-import">Import as draft</button></div></div></form></details>
 <details class="agent-access"><summary>Agent draft access</summary><p>Generate a temporary token when an agent asks to create or edit a skill draft. Give it to the agent to pass as draft_token in save_skill_draft. It cannot publish skills. A new token replaces the old one.</p><button id="generate-draft-token">Generate draft token</button><button id="revoke-draft-token">Revoke draft token</button><p id="draft-grant" hidden><code id="draft-secret"></code> · <span id="draft-expiry"></span></p></details>
+<p class="setup-reminder" id="listed-warning" hidden></p>
 <div id="skills"></div>
 <details class="form-panel" id="install-panel" hidden><summary>Pi install recipe</summary>
 <form id="install-editor">
@@ -293,6 +296,7 @@ const icons = {
  source:'M10 13a4 4 0 0 0 6 .4l4-4a4 4 0 0 0-5.6-5.6l-2 2 M14 11a4 4 0 0 0-6-.4l-4 4a4 4 0 0 0 5.6 5.6l2-2',
  review:'M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12 M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6',
  publish:'m5 12 4 4L19 6', reject:'m6 6 12 12 M6 18 18 6',
+ list:'M8 6h13 M8 12h13 M8 18h13 M3 6h.01 M3 12h.01 M3 18h.01', unlist:'M8 6h13 M8 12h7 M8 18h5 M3 6h.01 M3 12h.01 M3 18h.01 M17 15l5 5 M22 15l-5 5',
  enable:'m8 5 11 7-11 7Z', disable:'M8 5v14 M16 5v14',
  rollback:'M3 10h11a7 7 0 0 1 0 14 M3 10l5-5 M3 10l5 5',
  update:'M20 7v5h-5 M4 17v-5h5 M6 7a7 7 0 0 1 12-2l2 3 M4 16l2 3a7 7 0 0 0 12-2',
@@ -337,6 +341,23 @@ function groupCard(key,members) {
   if (!published.some(([,skill])=>Boolean(skill.enabled)!==enabled)) continue;
   actions.append(iconButton(enabled?'enable-group':'disable-group',enabled?'Enable all':'Disable all',enabled?'enable':'disable',
    ()=>applyGroup(published,skill=>({action:'set_enabled',revision:skill.published.id,enabled}))));
+ }
+ if (published.length) {
+  const visible=published.filter(([,skill])=>!skill.unlisted);
+  const current=visible.length===published.length ? 'all' : visible.length===1 ? 'only:'+visible[0][0] : 'custom';
+  const label=create('label','Agents see '); label.className='group-listing';
+  const select=create('select',''); select.dataset.action='group-listing';
+  const option=(value,text)=>{const o=create('option',text); o.value=value; select.append(o); return o;};
+  option('all','All skills');
+  for (const [name] of published) option('only:'+name,'Only '+name);
+  if (current==='custom') option('custom','Custom').disabled=true;
+  select.value=current;
+  select.onchange=()=>{
+   const choice=select.value; select.value=current;
+   request(api+'/actions',{actions:Object.fromEntries(published.map(([name,skill])=>
+    [name,{action:'set_listed',revision:skill.published.id,listed:choice==='all' || choice==='only:'+name}]))},'Saved.');
+  };
+  label.append(select); actions.append(label);
  }
  actions.append(iconButton('remove-group','Delete group','remove',()=>{
   if (confirm('Permanently delete all '+members.length+' skills in '+key+', including drafts and previous revisions?')) {
@@ -394,6 +415,9 @@ function render(skills) {
  el('workspace').hidden=false;
  el('skills').replaceChildren();
  if (!Object.keys(skills).length) {const empty=create('p','No skills yet. Create one or import from GitHub below.'); empty.className='empty'; el('skills').append(empty);}
+ const listed=Object.values(skills).filter(skill=>skill.published && skill.enabled && !skill.unlisted).length;
+ el('listed-warning').hidden=listed<=100;
+ el('listed-warning').textContent=listed>100 ? listed+' skills are listed. Claude Code shows at most 100 skills per server. Unlist some.' : '';
  const entries=Object.entries(skills), groups=new Map(), cards=new Map();
  for (const pair of entries) {
   const key=repoKey(pair[1]);
@@ -416,6 +440,10 @@ function render(skills) {
   const title=create('h2',name); title.className='skill-name';
   const state=create('span',p ? (skill.enabled?'Enabled':'Disabled') : 'Not published'); state.className='skill-state'+(p && skill.enabled?' enabled':'');
   const actions=create('div',''); actions.className='skill-actions'; heading.append(title,state,actions);
+  if (p && skill.unlisted) {
+   const hidden=create('span','Unlisted'); hidden.className='skill-state'; hidden.title='Agents can load this skill by name, but it is not in their skill list.';
+   heading.insertBefore(hidden,actions);
+  }
   if (p && d?.source && d.base_revision === p.id) {
    const pending=create('span','Update pending approval'); pending.className='skill-state pending';
    heading.insertBefore(pending,actions);
@@ -480,6 +508,7 @@ function render(skills) {
   }
   if (p) {
    button('set_enabled',skill.enabled?'Disable':'Enable',skill.enabled?'disable':'enable',()=>apply(name,'set_enabled',{revision,enabled:!skill.enabled}));
+   button('set_listed',skill.unlisted?'List for agents':'Unlist for agents',skill.unlisted?'list':'unlist',()=>apply(name,'set_listed',{revision,listed:Boolean(skill.unlisted)}));
    if (skill.previous) button('rollback','Rollback','rollback',()=>{if(confirm('Publish the previous revision of '+name+'?')) apply(name,'rollback',{revision});});
    if (p.source && !d && !grouped) button('check-update','Check for update','update',()=>request(endpoint(name,'check-update'),{revision},'Update staged.'));
   }

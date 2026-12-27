@@ -131,11 +131,11 @@ fn skills_lifecycle() {
     let path = dir.path().join("aiproxy-skills.json");
     let store = SkillsStore::open(path.clone()).unwrap();
     let draft = save(&store, BODY, None, None);
-    assert!(store.catalog().is_empty());
+    assert!(store.catalog(None).is_empty());
     let initial = publish(&store, draft, None);
     assert!(store.load("example").is_err());
     enable(&store, initial);
-    assert_eq!(store.catalog()[0].name, "example");
+    assert_eq!(store.catalog(None)[0].name, "example");
     assert_eq!(store.load("example").unwrap().content, BODY);
     let draft = save(&store, EDIT, Some(initial), None);
     assert_eq!(store.load("example").unwrap().content, BODY);
@@ -304,4 +304,71 @@ fn skills_accept_cloudflare_scale_bundle() {
         .map(|i| (format!("f{i}.md"), SkillFile::new(b"x", false, None)))
         .collect();
     assert!(validate_files(&too_many).is_err());
+}
+
+fn add_enabled(store: &SkillsStore, name: &str) -> u64 {
+    let draft = store
+        .apply(
+            name,
+            Action::SaveTextDraft {
+                content: format!("---\nname: {name}\ndescription: About {name}\n---\nBody\n"),
+                note: None,
+                base_revision: None,
+                expected_draft_revision: None,
+            },
+        )
+        .unwrap()
+        .skills[name]
+        .draft
+        .as_ref()
+        .unwrap()
+        .id;
+    let publish = Action::Publish {
+        draft_revision: draft,
+        base_revision: None,
+        hook_sha256: None,
+        install_sha256: None,
+    };
+    let revision = store.apply(name, publish).unwrap().skills[name]
+        .published
+        .as_ref()
+        .unwrap()
+        .id;
+    let enabled = true;
+    store
+        .apply(name, Action::SetEnabled { revision, enabled })
+        .unwrap();
+    revision
+}
+
+fn listed(store: &SkillsStore) -> Vec<String> {
+    store.catalog(None).into_iter().map(|s| s.name).collect()
+}
+
+#[test]
+fn skills_unlisted_stay_loadable_but_leave_the_catalog() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("aiproxy-skills.json");
+    let store = SkillsStore::open(path.clone()).unwrap();
+    add_enabled(&store, "a");
+    let revision = add_enabled(&store, "b");
+    assert_eq!(listed(&store), ["a", "b"]);
+    let hide = |revision| Action::SetListed {
+        revision,
+        listed: false,
+    };
+    assert!(matches!(
+        store.apply("b", hide(revision + 100)),
+        Err(aiproxy::skills::SkillsError::Conflict)
+    ));
+    store.apply("b", hide(revision)).unwrap();
+    let store = SkillsStore::open(path).unwrap();
+    assert_eq!(listed(&store), ["a"]);
+    assert!(store.load("b").is_ok());
+    assert!(store.catalog(Some("missing")).is_empty());
+    let enabled = false;
+    store
+        .apply("b", Action::SetEnabled { revision, enabled })
+        .unwrap();
+    assert!(store.load("b").is_err());
 }

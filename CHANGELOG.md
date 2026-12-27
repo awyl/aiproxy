@@ -10,8 +10,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Ordered model alias targets with HTTP 429 failover before a response starts. Each cooled target recovers at its reset time (60-second fallback), all-cooling requests return the saved 429 body for the earliest reset, and legacy single-string aliases remain accepted. Successful model responses include `X-Aiproxy-Target` with the provider/model target that served the request.
 - `/v1/models` metadata carries pi's `inputLimits` (how large a picture a model takes), so clients can shrink pictures before sending them.
 
+- Skills can be unlisted on `/skills`, one by one or for a whole group with **Agents see**. Agents no longer see them in `list_skills`, but still load them by name.
+
 ### Changed
-- A skill group import, update or action takes one revision number for the whole group instead of one per skill. Older aiproxy versions cannot open a `skills.json` that contains shared revision numbers.
+- A skill group import, update or action takes one revision number for the whole group instead of one per skill. Older aiproxy versions cannot open an `aiproxy-skills.json` that contains shared revision numbers.
 - One import takes up to 256 skills (was 64), and the registry holds up to 1,024 (was 64).
 - Group imports and update checks fetch the repository once instead of once per skill.
 

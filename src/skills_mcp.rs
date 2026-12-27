@@ -142,11 +142,18 @@ struct Draft {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Empty {}
+struct ListSkills {
+    group: Option<String>,
+}
 impl Handler {
     pub(crate) fn tools() -> Vec<Tool> {
         vec![
-            tool("list_skills", "List enabled skill metadata", json!({}), &[]),
+            tool(
+                "list_skills",
+                "List skills agents should know about. Some groups list only an entry skill that names the others; load those by name, or pass group to list a whole group.",
+                json!({"group":{"type":"string","description":"Group name: the part before the colon in a skill name."}}),
+                &[],
+            ),
             tool(
                 "load_skill",
                 "Load current approved instructions and note by name",
@@ -184,8 +191,8 @@ impl Handler {
         let invalid = |_| SkillsError::Invalid("invalid tool arguments");
         match request.name.as_ref() {
             "list_skills" => {
-                let _: Empty = serde_json::from_value(args).map_err(invalid)?;
-                Ok(json!(self.0.catalog()))
+                let ListSkills { group } = serde_json::from_value(args).map_err(invalid)?;
+                Ok(json!(self.0.catalog(group.as_deref())))
             }
             "load_skill" => {
                 let LoadSkill {

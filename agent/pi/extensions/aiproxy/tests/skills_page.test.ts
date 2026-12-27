@@ -191,6 +191,55 @@ it('collapses group members and applies group controls without opening the list'
  } finally {dom.window.close();}
 });
 
+it('chooses which skills of a group agents see', async () => {
+ const page=readFileSync(new URL('../../../../../src/skills_page.html',import.meta.url),'utf8');
+ const source={owner:'gamedev-skills',repo:'pack'};
+ const member=(unlisted?:boolean)=>({enabled:true,published:{id:1,source,files:{}},...(unlisted?{unlisted}:{})});
+ let skills:Record<string,unknown>={router:member(),rpg:member(),draft:{draft:{id:3,source,files:{}}}};
+ const calls:{path:string,body:unknown}[]=[];
+ const dom=new JSDOM(page,{url:'https://proxy.test/skills',runScripts:'dangerously',beforeParse(w){
+  w.fetch=(async(path:string,init?:RequestInit)=>{
+   if(init?.method==='POST') {
+    calls.push({path,body:JSON.parse(String(init.body))});
+    skills=calls.length===1 ? {router:member(),rpg:member(true)} : {router:member(true),rpg:member(true)};
+   }
+   return Response.json({skills});
+  }) as typeof w.fetch;
+ }});
+ try {
+  const d=dom.window.document, settle=()=>new Promise(r=>setTimeout(r,0));
+  const select=()=>d.querySelector<HTMLSelectElement>('[data-action=group-listing]')!;
+  const shown=()=>select().selectedOptions[0].textContent;
+  await settle();
+  expect(shown()).toBe('All skills');
+  expect([...select().options].map(o=>o.textContent)).toEqual(['All skills','Only router','Only rpg']);
+  select().value='only:router'; select().dispatchEvent(new dom.window.Event('change')); await settle();
+  expect(calls[0]).toEqual({path:'/api/skills/groups/gamedev-skills/pack/actions',body:{actions:{
+   router:{action:'set_listed',revision:1,listed:true},rpg:{action:'set_listed',revision:1,listed:false},
+  }}});
+  expect(shown()).toBe('Only router');
+  const rows=[...d.querySelectorAll('.skill-row')];
+  expect(rows[0].textContent).not.toContain('Unlisted');
+  expect(rows[1].textContent).toContain('Unlisted');
+  rows[1].querySelector<HTMLButtonElement>('[data-action=set_listed]')!.click(); await settle();
+  expect(calls[1]).toEqual({path:'/api/skills/rpg/actions',body:{action:'set_listed',revision:1,listed:true}});
+  expect(shown()).toBe('Custom');
+ } finally {dom.window.close();}
+});
+
+it('warns when Claude Code would not show every listed skill', async () => {
+ const page=readFileSync(new URL('../../../../../src/skills_page.html',import.meta.url),'utf8');
+ const skills=(count:number)=>Object.fromEntries(Array.from({length:count},(_,i)=>['s'+i,{enabled:true,published:{id:1,files:{}}}]));
+ for (const [count,warns] of [[100,false],[101,true]] as const) {
+  const dom=new JSDOM(page,{url:'https://proxy.test/skills',runScripts:'dangerously',beforeParse(w){
+   w.fetch=(async()=>Response.json({skills:skills(count)})) as unknown as typeof w.fetch;
+  }});
+  await new Promise(r=>setTimeout(r,0));
+  expect(dom.window.document.body.textContent!.includes('101 skills are listed.')).toBe(warns);
+  dom.window.close();
+ }
+});
+
 it.each([true,false])('uses a supported server first (%s) or explains the instructions-only fallback', async available => {
  const page=readFileSync(new URL('../../../../../src/skills_page.html',import.meta.url),'utf8');
  const commit='a'.repeat(40), url='https://github.com/test/repo';
