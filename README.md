@@ -681,7 +681,9 @@ Claude Code shows skills this way only in interactive sessions connected directl
 Anthropic: not with `claude -p`, the Agent SDK or a custom `ANTHROPIC_BASE_URL`.
 Team and Enterprise organizations may have to turn it on. In all these cases the
 agent can still use the `list_skills` and `load_skill` tools. Claude Code shows at most
-100 skills per server; it opens an unlisted skill when another skill names it.
+100 skills per server; it opens an unlisted skill when another skill names it. When two
+groups have a skill with the same name, it adds the group, as in
+`superpowers:brainstorming`.
 
 For creating **or editing** a skill, sign in to `/skills`, select **Generate draft
 token**, and give that temporary token to the agent. It makes one ordinary MCP
