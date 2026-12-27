@@ -1,5 +1,5 @@
 use crate::skills::{SkillsError, SkillsStore};
-use crate::skills_ext::{self, EXTENSION};
+use crate::skills_ext::{self, EXTENSION, TTL_MS};
 use axum::{
     Router,
     extract::{Path, Query, Request, State},
@@ -298,7 +298,19 @@ impl ServerHandler for Handler {
         _: Option<PaginatedRequestParams>,
         _: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        Ok(ListToolsResult::with_all_items(Self::tools()))
+        Ok(ListToolsResult::with_all_items(Self::tools())
+            .with_ttl_ms(TTL_MS)
+            .with_cache_scope(CacheScope::Public))
+    }
+    /// Empty: clients find skill files through `skills/list`.
+    async fn list_resources(
+        &self,
+        _: Option<PaginatedRequestParams>,
+        _: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, ErrorData> {
+        Ok(ListResourcesResult::default()
+            .with_ttl_ms(TTL_MS)
+            .with_cache_scope(CacheScope::Public))
     }
     async fn call_tool(
         &self,

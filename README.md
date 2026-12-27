@@ -664,8 +664,24 @@ skill in `loadSkills`: Pi installs or verifies the package, connects its local
 tools if declared, and uses the same startup skill loader. See the
 [Pi extension's install requirements](agent/pi/extensions/aiproxy/README.md#local-skill-dependencies).
 
-A stock Streamable HTTP MCP client can read instructions from `/mcp/skills`
-without a token. It does not install Pi hooks.
+Any Streamable HTTP MCP client can read skills from `/mcp/skills` without a
+token. It does not install Pi hooks. Clients that support the MCP Skills extension
+also show listed skills as their own:
+
+| Agent | Setup | How skills appear |
+|---|---|---|
+| Claude Code 2.1.331+ | `claude mcp add --transport http --scope user skills http://127.0.0.1:8080/mcp/skills` | `/skills:router` |
+| opencode | `"mcp": {"skills": {"type": "remote", "url": "http://127.0.0.1:8080/mcp/skills"}}` in `opencode.json` | in its skill list (not tested) |
+| Pi, yuck | `skills` in their aiproxy MCP server list | `skills__list_skills` and `skills__load_skill` |
+
+If the same client also uses `/mcp`, leave `skills` out of its `X-MCP-Servers`, or
+it gets the skill tools twice.
+
+Claude Code shows skills this way only in interactive sessions connected directly to
+Anthropic: not with `claude -p`, the Agent SDK or a custom `ANTHROPIC_BASE_URL`.
+Team and Enterprise organizations may have to turn it on. In all these cases the
+agent can still use the `list_skills` and `load_skill` tools. Claude Code shows at most
+100 skills per server; it opens an unlisted skill when another skill names it.
 
 For creating **or editing** a skill, sign in to `/skills`, select **Generate draft
 token**, and give that temporary token to the agent. It makes one ordinary MCP

@@ -12,7 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Imported skills have a group: `superpowers:brainstorming`. Repositories can now share skill names. Choose the group when importing, or use **Rename group**. Short names keep working while only one enabled skill has them.
 - The Pi extension accepts full skill names in `loadSkills`, `installSkills` and `skills__load_skill`.
-- `/mcp/skills` speaks the MCP Skills extension (`io.modelcontextprotocol/skills`), so clients that support it, such as Claude Code, show the skills as their own.
+- `/mcp/skills` speaks the MCP Skills extension (`io.modelcontextprotocol/skills`), so clients that support it, such as Claude Code, show the skills as their own. The README has the setup line for each agent.
 - Skills can be unlisted on `/skills`, one by one or for a whole group with **Agents see**. Agents no longer see them in `list_skills`, but still load them by name.
 
 ### Changed

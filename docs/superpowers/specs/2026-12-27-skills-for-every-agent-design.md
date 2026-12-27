@@ -55,7 +55,9 @@ The state file moves from version 1 to version 2. On opening a version 1 file, a
 
 ## Known limits
 
-- Whether Claude Code opens an *unlisted* skill by its address is not documented. Task 7 finds out. `load_skill` is the fallback and the served text says so.
+- Tested with Claude Code 2.1.354: it shows the listed skills as `/skills:<name>`, and opens an *unlisted* skill by the address that the served text gives (`/skills:router` opened `godot-2d-movement`). It also reads files of neighbouring skills.
+- Claude Code uses the extension only in interactive sessions connected directly to Anthropic, not with `claude -p`, the Agent SDK or a custom `ANTHROPIC_BASE_URL`. There, agents use `list_skills` and `load_skill`.
+- opencode was not tested.
 - Scripts inside a skill need the files on disk. Pi and Claude Code agents must still run `aiproxy skills fetch`; yuck writes the files itself. A script in a neighbouring skill needs both skills fetched into neighbouring folders.
 
 ## Not included

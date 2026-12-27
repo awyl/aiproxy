@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::fmt::Write;
 
 pub(crate) const EXTENSION: &str = "io.modelcontextprotocol/skills";
-const TTL_MS: u64 = 60_000;
+pub(crate) const TTL_MS: u64 = 60_000;
 const MAIN: &str = "SKILL.md";
 
 /// Enabled and listed skills.

@@ -1122,6 +1122,11 @@ async fn skills_extension_answers_the_2026_07_28_protocol() {
     assert_eq!(read["result"]["contents"][0]["text"], text, "{read}");
     let resources = send("resources/list", json!({})).await;
     assert_eq!(resources["result"]["resources"], json!([]));
+    let tools = send("tools/list", json!({})).await;
+    for result in [&found, &list, &get, &read, &resources, &tools].map(|r| &r["result"]) {
+        assert!(result["ttlMs"].is_u64(), "{result}");
+        assert!(result["cacheScope"].is_string(), "{result}");
+    }
     for method in ["skills/get", "resources/read"] {
         let missing = send(method, json!({"uri":"skill://local/nope/SKILL.md"})).await;
         assert_eq!(missing["error"]["code"], -32602, "{method}: {missing}");
