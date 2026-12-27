@@ -1,6 +1,6 @@
 //! MCP Skills extension (SEP-2640): serves the registry as `skill://GROUP/NAME/PATH` resources.
 use crate::skill_names::{LOCAL, split};
-use crate::skills::{AdminSnapshot, Skill, SkillFile, SkillsStore, Snapshot, frontmatter};
+use crate::skills::{AdminSnapshot, SkillFile, SkillsStore, Snapshot, frontmatter};
 use rmcp::model::{CacheScope, ReadResourceResult, ResourceContents};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -17,7 +17,7 @@ pub(crate) fn list(store: &SkillsStore) -> Value {
             .skills
             .iter()
             .filter(|(_, skill)| !skill.unlisted)
-            .filter_map(|(key, skill)| Some(entry(key, enabled(skill)?)))
+            .filter_map(|(key, skill)| Some(entry(key, skill.active()?)))
             .collect::<Vec<_>>()
     });
     json!({"resultType":"complete","skills":skills,"ttlMs":TTL_MS,"cacheScope":"public"})
@@ -58,10 +58,6 @@ pub(crate) fn read(store: &SkillsStore, uri: &str) -> Option<ReadResourceResult>
     )
 }
 
-fn enabled(skill: &Skill) -> Option<&Snapshot> {
-    skill.published.as_ref().filter(|_| skill.enabled)
-}
-
 /// Files in the skill's own folder, by their path in it. A Pi extension import also has
 /// files outside that folder; those are only for Pi.
 fn files(snapshot: &Snapshot) -> impl Iterator<Item = (&str, &SkillFile)> {
@@ -98,7 +94,7 @@ fn find<'a>(state: &'a AdminSnapshot, uri: &str) -> Option<(&'a str, &'a Snapsho
         format!("{group}:{name}")
     };
     let (key, skill) = state.skills.get_key_value(&key)?;
-    let snapshot = enabled(skill)?;
+    let snapshot = skill.active()?;
     let (path, _) = files(snapshot).find(|(path, _)| address(key, path) == uri)?;
     Some((key, snapshot, path))
 }

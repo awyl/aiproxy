@@ -119,6 +119,12 @@ pub struct Skill {
     pub published: Option<Snapshot>,
     pub previous: Option<Snapshot>,
 }
+impl Skill {
+    /// The published revision, while the skill is enabled.
+    pub(crate) fn active(&self) -> Option<&Snapshot> {
+        self.published.as_ref().filter(|_| self.enabled)
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdminSnapshot {
     version: u8,
@@ -284,18 +290,12 @@ impl SkillsStore {
                 Some(group) => split(key).0 == Some(group),
             })
             .filter_map(|(key, s)| {
-                let p = s.published.as_ref().filter(|_| s.enabled)?;
-                let Metadata {
-                    name: _,
-                    description,
-                    license,
-                    compatibility,
-                } = p.metadata.clone();
+                let p = s.active()?;
                 Some(CatalogEntry {
                     name: key.clone(),
-                    description,
-                    license,
-                    compatibility,
+                    description: p.metadata.description.clone(),
+                    license: p.metadata.license.clone(),
+                    compatibility: p.metadata.compatibility.clone(),
                     revision: p.id,
                 })
             })
@@ -620,10 +620,7 @@ fn current<'a>(
     name: &str,
     revision: Option<u64>,
 ) -> Result<(&'a str, &'a Snapshot), SkillsError> {
-    let enabled = |(key, s): (&'a String, &'a Skill)| {
-        let p = s.published.as_ref().filter(|_| s.enabled)?;
-        Some((key.as_str(), p))
-    };
+    let enabled = |(key, s): (&'a String, &'a Skill)| Some((key.as_str(), s.active()?));
     let mut found = state
         .skills
         .get_key_value(name)

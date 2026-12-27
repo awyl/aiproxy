@@ -147,7 +147,7 @@ async fn discover(
 ) -> Result<Json<Discovered>, ApiError> {
     let found = github.discover(&req.url).await?;
     let source = repository(&req.url)?;
-    let existing = group_of(&store.admin_snapshot(), &source.owner, &source.repo);
+    let existing = store.view(|state| group_of(state, &source.owner, &source.repo));
     Ok(Json(Discovered {
         group_locked: existing.is_some(),
         group: existing
@@ -220,7 +220,7 @@ async fn rename_group(
     Path((owner, repo)): Path<(String, String)>,
     Json(RenameRequest { group }): Json<RenameRequest>,
 ) -> Result<Json<AdminSnapshot>, ApiError> {
-    check_group_name(&store.admin_snapshot(), &group, &owner, &repo)?;
+    store.view(|state| check_group_name(state, &group, &owner, &repo))?;
     Ok(Json(
         group_write(store, move |state| {
             if group_owner(state, &group, &owner, &repo).is_some() {
@@ -269,9 +269,10 @@ async fn import(
     Json(req): Json<ImportRequest>,
 ) -> Result<Json<AdminSnapshot>, ApiError> {
     let source = repository(&req.url)?;
-    let before = store.admin_snapshot();
-    check_import_group(&before, &req.group, &source.owner, &source.repo)?;
-    refuse_existing(&before, &req.group, std::iter::once(&req.name))?;
+    store.view(|state| {
+        check_import_group(state, &req.group, &source.owner, &source.repo)?;
+        refuse_existing(state, &req.group, std::iter::once(&req.name))
+    })?;
     let imported = github
         .import(
             &req.url,
@@ -376,9 +377,10 @@ async fn import_group(
         return Err(ImportError::Invalid("Choose only one folder for each skill name.").into());
     }
     let source = repository(&req.url)?;
-    let before = store.admin_snapshot();
-    check_import_group(&before, &req.group, &source.owner, &source.repo)?;
-    refuse_existing(&before, &req.group, req.skills.iter().map(|s| &s.name))?;
+    store.view(|state| {
+        check_import_group(state, &req.group, &source.owner, &source.repo)?;
+        refuse_existing(state, &req.group, req.skills.iter().map(|s| &s.name))
+    })?;
     let members = req
         .skills
         .into_iter()
