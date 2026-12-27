@@ -1,4 +1,5 @@
 use crate::skills::{SkillsError, SkillsStore};
+use crate::skills_ext::{self, EXTENSION};
 use axum::{
     Router,
     extract::{Path, Query, Request, State},
@@ -248,9 +249,49 @@ impl Handler {
 }
 impl ServerHandler for Handler {
     fn get_info(&self) -> ServerInfo {
-        let mut info = ServerInfo::new(ServerCapabilities::builder().enable_tools().build());
+        let mut capabilities = ServerCapabilities::builder()
+            .enable_tools()
+            .enable_resources()
+            .build();
+        capabilities.extensions = Some([(EXTENSION.into(), Default::default())].into());
+        let mut info = ServerInfo::new(capabilities);
         info.instructions = Some(INSTRUCTIONS.into());
         info
+    }
+    async fn on_custom_request(
+        &self,
+        request: CustomRequest,
+        _: RequestContext<RoleServer>,
+    ) -> Result<CustomResult, ErrorData> {
+        match request.method.as_str() {
+            "skills/list" => {
+                let store = self.0.clone();
+                tokio::task::spawn_blocking(move || CustomResult(skills_ext::list(&store)))
+                    .await
+                    .map_err(|_| ErrorData::internal_error("could not list skills", None))
+            }
+            "skills/get" => request
+                .params
+                .as_ref()
+                .and_then(|params| params.get("uri")?.as_str())
+                .and_then(|uri| skills_ext::get(&self.0, uri))
+                .map(CustomResult)
+                .ok_or_else(|| ErrorData::invalid_params("unknown skill", None)),
+            method => Err(ErrorData::new(
+                ErrorCode::METHOD_NOT_FOUND,
+                method.to_string(),
+                None,
+            )),
+        }
+    }
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, ErrorData> {
+        skills_ext::read(&self.0, &request.uri)
+            .map(ReadResourceResponse::Complete)
+            .ok_or_else(|| ErrorData::invalid_params("unknown resource", None))
     }
     async fn list_tools(
         &self,

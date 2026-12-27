@@ -26,6 +26,7 @@ mod skill_install;
 mod skill_names;
 pub mod skills;
 mod skills_api;
+mod skills_ext;
 pub mod skills_fetch;
 mod skills_github;
 mod skills_mcp;

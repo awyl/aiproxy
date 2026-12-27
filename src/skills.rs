@@ -103,7 +103,7 @@ impl Source {
 }
 
 impl Snapshot {
-    fn skill_path(&self) -> &str {
+    pub(crate) fn skill_path(&self) -> &str {
         self.pi_hook
             .as_ref()
             .map_or("SKILL.md", |hook| &hook.skill_path)
@@ -268,6 +268,9 @@ impl SkillsStore {
     }
     pub fn admin_snapshot(&self) -> AdminSnapshot {
         self.state.lock().unwrap().clone()
+    }
+    pub(crate) fn view<T>(&self, read: impl FnOnce(&AdminSnapshot) -> T) -> T {
+        read(&self.state.lock().unwrap())
     }
     /// Enabled skills agents should see, or every enabled skill of one group.
     pub fn catalog(&self, group: Option<&str>) -> Vec<CatalogEntry> {
@@ -866,7 +869,8 @@ fn markdown(files: &Files, path: &str) -> Result<String, SkillsError> {
     let file = files.get(path).ok_or(invalid("SKILL.md is required"))?;
     String::from_utf8(file.bytes()?).map_err(|_| invalid("SKILL.md must be UTF-8"))
 }
-pub fn parse_metadata(content: &str) -> Result<Metadata, SkillsError> {
+/// The YAML between the `---` lines of a `SKILL.md`.
+fn frontmatter_yaml(content: &str) -> Result<String, SkillsError> {
     let mut lines = content.lines();
     if lines.next() != Some("---") {
         return Err(invalid("expected SKILL.md frontmatter"));
@@ -874,19 +878,7 @@ pub fn parse_metadata(content: &str) -> Result<Metadata, SkillsError> {
     let mut yaml = String::new();
     for line in lines {
         if line == "---" {
-            let m: Metadata =
-                serde_yaml::from_str(&yaml).map_err(|_| invalid("invalid SKILL.md frontmatter"))?;
-            if !valid_name(&m.name)
-                || m.description.trim().is_empty()
-                || m.description.len() > 1024
-                || [&m.license, &m.compatibility]
-                    .into_iter()
-                    .flatten()
-                    .any(|s| s.len() > 1024)
-            {
-                return Err(invalid("invalid skill metadata"));
-            }
-            return Ok(m);
+            return Ok(yaml);
         }
         if yaml.len() + line.len() + 1 > 8192 {
             break;
@@ -895,6 +887,35 @@ pub fn parse_metadata(content: &str) -> Result<Metadata, SkillsError> {
         yaml.push('\n');
     }
     Err(invalid("unterminated or oversized frontmatter"))
+}
+pub fn parse_metadata(content: &str) -> Result<Metadata, SkillsError> {
+    let m: Metadata = serde_yaml::from_str(&frontmatter_yaml(content)?)
+        .map_err(|_| invalid("invalid SKILL.md frontmatter"))?;
+    if !valid_name(&m.name)
+        || m.description.trim().is_empty()
+        || m.description.len() > 1024
+        || [&m.license, &m.compatibility]
+            .into_iter()
+            .flatten()
+            .any(|s| s.len() > 1024)
+    {
+        return Err(invalid("invalid skill metadata"));
+    }
+    Ok(m)
+}
+/// Every frontmatter field of a `SKILL.md`, unchanged.
+pub(crate) fn frontmatter(snapshot: &Snapshot) -> serde_json::Value {
+    markdown(&snapshot.files, snapshot.skill_path())
+        .and_then(|text| frontmatter_yaml(&text))
+        .ok()
+        .and_then(|yaml| serde_yaml::from_str(&yaml).ok())
+        // YAML that JSON cannot hold, such as a list as a key.
+        .unwrap_or_else(|| {
+            let Metadata {
+                name, description, ..
+            } = &snapshot.metadata;
+            serde_json::json!({"name":name,"description":description})
+        })
 }
 pub fn validate_files(files: &Files) -> Result<(), SkillsError> {
     if files.len() > MAX_FILES {

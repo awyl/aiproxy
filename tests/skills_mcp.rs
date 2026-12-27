@@ -1049,3 +1049,84 @@ async fn pi_hooks_are_opt_in_and_bound_to_the_enabled_published_snapshot() {
     }
     task.abort();
 }
+
+#[tokio::test]
+async fn skills_extension_answers_the_2026_07_28_protocol() {
+    use aiproxy::skills::{Action, SkillsStore};
+    let dir = tempfile::tempdir().unwrap();
+    let store = SkillsStore::open(dir.path().join("aiproxy-skills.json")).unwrap();
+    let text = "---\nname: example\ndescription: Example\n---\nBODY-CANARY";
+    let draft_revision = store
+        .save_agent_draft("example", text.into(), None, None)
+        .unwrap();
+    let publish = Action::Publish {
+        draft_revision,
+        base_revision: None,
+        hook_sha256: None,
+        install_sha256: None,
+    };
+    let state = store.apply("example", publish).unwrap();
+    let revision = state.skills["example"].published.as_ref().unwrap().id;
+    let enabled = true;
+    store
+        .apply("example", Action::SetEnabled { revision, enabled })
+        .unwrap();
+    drop(store);
+    let (listener, app) = server::build(
+        Config::from_yaml(CFG).unwrap(),
+        dir.path().join("config.yaml"),
+    )
+    .await
+    .unwrap();
+    let url = format!("http://{}/mcp/skills", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let http = reqwest::Client::new();
+    let send = async |method: &str, mut params: Value| -> Value {
+        params["_meta"] = json!({
+            "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+            "io.modelcontextprotocol/clientInfo":{"name":"probe","version":"1"},
+            "io.modelcontextprotocol/clientCapabilities":{}
+        });
+        let mut request = http
+            .post(&url)
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-protocol-version", "2026-07-28")
+            .header("mcp-method", method);
+        if method == "resources/read" {
+            request = request.header("mcp-name", params["uri"].as_str().unwrap());
+        }
+        let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
+        request
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    };
+    let found = send("server/discover", json!({})).await;
+    let capabilities = &found["result"]["capabilities"];
+    assert!(capabilities["resources"].is_object(), "{found}");
+    assert!(capabilities["tools"].is_object());
+    assert_eq!(
+        capabilities["extensions"]["io.modelcontextprotocol/skills"],
+        json!({})
+    );
+    let uri = "skill://local/example/SKILL.md";
+    let list = send("skills/list", json!({})).await;
+    assert_eq!(list["result"]["skills"][0]["uri"], uri, "{list}");
+    let get = send("skills/get", json!({"uri":uri})).await;
+    assert_eq!(get["result"]["skill"], list["result"]["skills"][0]);
+    let read = send("resources/read", json!({"uri":uri})).await;
+    assert_eq!(read["result"]["contents"][0]["text"], text, "{read}");
+    let resources = send("resources/list", json!({})).await;
+    assert_eq!(resources["result"]["resources"], json!([]));
+    for method in ["skills/get", "resources/read"] {
+        let missing = send(method, json!({"uri":"skill://local/nope/SKILL.md"})).await;
+        assert_eq!(missing["error"]["code"], -32602, "{method}: {missing}");
+    }
+    let unknown = send("skills/other", json!({})).await;
+    assert_eq!(unknown["error"]["code"], -32601, "{unknown}");
+    server.abort();
+}
