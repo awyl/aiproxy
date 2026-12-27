@@ -1,4 +1,5 @@
-use crate::skills::{Bundle, MAX_BUNDLE, valid_name, validate_files};
+use crate::skill_names::valid_key;
+use crate::skills::{Bundle, MAX_BUNDLE, validate_files};
 use reqwest::{Url, redirect::Policy};
 use std::{
     fs,
@@ -26,7 +27,7 @@ pub async fn fetch(
         || url.password().is_some()
         || url.query().is_some()
         || url.fragment().is_some()
-        || !valid_name(name)
+        || !valid_key(name)
     {
         return Err("expected a skill name and HTTPS or loopback HTTP base URL".into());
     }

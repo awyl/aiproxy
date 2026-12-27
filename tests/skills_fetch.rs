@@ -3,13 +3,18 @@ use serde_json::json;
 use std::{path::Path, process::Output};
 
 async fn fetch(body: String, path: &Path) -> Output {
+    fetch_named("example", body, path).await
+}
+async fn fetch_named(name: &'static str, body: String, path: &Path) -> Output {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let app = Router::new().route(
-        "/api/skills/example/bundle",
+        "/api/skills/{name}/bundle",
         get(
-            move |headers: axum::http::HeaderMap,
+            move |axum::extract::Path(requested): axum::extract::Path<String>,
+                  headers: axum::http::HeaderMap,
                   axum::extract::RawQuery(query): axum::extract::RawQuery| async move {
+                assert_eq!(requested, name);
                 assert!(!headers.contains_key("authorization"));
                 assert_eq!(query.as_deref(), Some("revision=7"));
                 body
@@ -21,7 +26,7 @@ async fn fetch(body: String, path: &Path) -> Output {
         .args([
             "skills",
             "fetch",
-            "example",
+            name,
             "--revision",
             "7",
             "--base-url",
@@ -111,4 +116,19 @@ async fn skills_fetch_preserves_the_nested_skill_entrypoint_for_pi_imports() {
     );
     assert_eq!(std::fs::read(out.join(markdown)).unwrap(), b"instructions");
     assert!(!out.join("SKILL.md").exists());
+}
+
+#[tokio::test]
+async fn skills_fetch_accepts_a_group_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = json!({"revision":7,"files":{"SKILL.md":file(b"instructions",false)}}).to_string();
+    let out = dir.path().join("x");
+    let result = fetch_named("g:x", body.clone(), &out).await;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let bad = fetch_named("a:b:c", body, &dir.path().join("bad")).await;
+    assert!(!bad.status.success());
 }

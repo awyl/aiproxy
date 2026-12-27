@@ -1,4 +1,4 @@
-use aiproxy::skills::{Action, SkillsStore};
+use aiproxy::skills::{Action, SkillFile, SkillsError, SkillsStore, Source};
 
 const BODY: &str = "---
 name: example
@@ -288,7 +288,7 @@ fn skills_invalid_state() {
 
 #[test]
 fn skills_accept_cloudflare_scale_bundle() {
-    use aiproxy::skills::{SkillFile, validate_files};
+    use aiproxy::skills::validate_files;
     // cloudflare/security-audit-skill ships one skill with 75 files and 1.67 MiB of content.
     let files = (0..75)
         .map(|i| {
@@ -359,7 +359,7 @@ fn skills_unlisted_stay_loadable_but_leave_the_catalog() {
     };
     assert!(matches!(
         store.apply("b", hide(revision + 100)),
-        Err(aiproxy::skills::SkillsError::Conflict)
+        Err(SkillsError::Conflict)
     ));
     store.apply("b", hide(revision)).unwrap();
     let store = SkillsStore::open(path).unwrap();
@@ -371,4 +371,158 @@ fn skills_unlisted_stay_loadable_but_leave_the_catalog() {
         .apply("b", Action::SetEnabled { revision, enabled })
         .unwrap();
     assert!(store.load("b").is_err());
+}
+
+fn stage(store: &SkillsStore, key: &str, owner: &str) {
+    let name = key.split(':').next_back().unwrap();
+    let text = format!("---\nname: {name}\ndescription: About {name}\n---\nBody of {key}\n");
+    let files = [
+        ("SKILL.md", text.as_bytes()),
+        ("notes/more.md", key.as_bytes()),
+    ]
+    .map(|(path, bytes)| (path.to_string(), SkillFile::new(bytes, false, None)));
+    let source = Source {
+        owner: owner.into(),
+        repo: "Repo".into(),
+        folder: format!("skills/{name}"),
+        tracked_ref: None,
+        tracks_default: true,
+        commit: "a".repeat(40),
+        pi_entry: None,
+        server_manifest: None,
+    };
+    store
+        .stage_import(key, files.into(), source, None, None)
+        .unwrap();
+}
+
+fn publish_enabled(store: &SkillsStore, key: &str) -> u64 {
+    let draft_revision = store.admin_snapshot().skills[key]
+        .draft
+        .as_ref()
+        .unwrap()
+        .id;
+    let publish = Action::Publish {
+        draft_revision,
+        base_revision: None,
+        hook_sha256: None,
+        install_sha256: None,
+    };
+    let revision = store.apply(key, publish).unwrap().skills[key]
+        .published
+        .as_ref()
+        .unwrap()
+        .id;
+    let enabled = true;
+    store
+        .apply(key, Action::SetEnabled { revision, enabled })
+        .unwrap();
+    revision
+}
+
+fn keys(store: &SkillsStore) -> Vec<String> {
+    store.admin_snapshot().skills.into_keys().collect()
+}
+
+/// Writes the store's state as aiproxy did before groups, with a revision shared across skills.
+fn as_version_one(path: &std::path::Path) -> Vec<u8> {
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    state["version"] = 1.into();
+    for skill in state["skills"].as_object_mut().unwrap().values_mut() {
+        if skill["draft"].is_object() {
+            skill["draft"]["id"] = 1.into();
+        }
+    }
+    let bytes = serde_json::to_vec(&state).unwrap();
+    std::fs::write(path, &bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn skills_version_one_moves_to_groups_and_keeps_a_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("aiproxy-skills.json");
+    let backup = |suffix: &str| dir.path().join(format!("aiproxy-skills.json{suffix}"));
+    let store = SkillsStore::open(path.clone()).unwrap();
+    stage(&store, "x", "o1");
+    stage(&store, "z", "o1");
+    let mine = add_enabled(&store, "mine");
+    let old = as_version_one(&path);
+
+    // One repository: its name is enough.
+    let store = SkillsStore::open(path.clone()).unwrap();
+    assert_eq!(keys(&store), ["mine", "repo:x", "repo:z"]);
+    assert_eq!(std::fs::read(backup(".v1.bak")).unwrap(), old);
+    let hide = Action::SetListed {
+        revision: mine,
+        listed: false,
+    };
+    store.apply("mine", hide).unwrap();
+    let store = SkillsStore::open(path.clone()).unwrap();
+    assert_eq!(keys(&store), ["mine", "repo:x", "repo:z"]);
+    assert_eq!(std::fs::read(backup(".v1.bak")).unwrap(), old);
+    assert!(!backup(".v1-2.bak").exists());
+
+    // Two owners with the same repository name. An older backup is never replaced.
+    std::fs::remove_file(&path).unwrap();
+    let store = SkillsStore::open(path.clone()).unwrap();
+    stage(&store, "x", "o1");
+    stage(&store, "y", "o2");
+    let newer = as_version_one(&path);
+    let store = SkillsStore::open(path).unwrap();
+    assert_eq!(keys(&store), ["o1-repo:x", "o2-repo:y"]);
+    assert_eq!(std::fs::read(backup(".v1.bak")).unwrap(), old);
+    assert_eq!(std::fs::read(backup(".v1-2.bak")).unwrap(), newer);
+}
+
+#[test]
+fn skills_short_names_resolve_until_they_clash() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SkillsStore::open(dir.path().join("aiproxy-skills.json")).unwrap();
+    stage(&store, "g:x", "o1");
+    let g = publish_enabled(&store, "g:x");
+    assert_eq!(listed(&store), ["g:x"]);
+    assert_eq!(store.catalog(Some("g"))[0].name, "g:x");
+    for name in ["x", "g:x"] {
+        let loaded = store.load(name).unwrap();
+        assert_eq!(loaded.name, "g:x");
+        let note = loaded.group_note.unwrap();
+        assert!(note.starts_with("This skill belongs to the group g. "));
+        assert!(note.contains("such as other-skill, means g:other-skill:"));
+        assert!(store.bundle(name, g).is_ok());
+        let file = store.read_file(name, g, "notes/more.md").unwrap();
+        assert_eq!(file.bytes().unwrap(), b"g:x");
+    }
+
+    stage(&store, "h:x", "o2");
+    let h = publish_enabled(&store, "h:x");
+    let error = store.load("x").unwrap_err();
+    assert!(matches!(error, SkillsError::Ambiguous(_)));
+    assert_eq!(
+        error.to_string(),
+        "several skills are named x: g:x, h:x; use a full name"
+    );
+    assert_eq!(store.load("h:x").unwrap().name, "h:x");
+    let enabled = false;
+    let disable = Action::SetEnabled {
+        revision: h,
+        enabled,
+    };
+    store.apply("h:x", disable).unwrap();
+    assert_eq!(store.load("x").unwrap().name, "g:x");
+
+    // A skill written here has no group, never edits an imported one, and wins its short name.
+    let text = "---\nname: x\ndescription: Mine\n---\nMine\n".to_string();
+    assert!(
+        store
+            .save_agent_draft("n:x", text.clone(), None, None)
+            .is_err()
+    );
+    store.save_agent_draft("x", text, None, None).unwrap();
+    assert_eq!(keys(&store), ["g:x", "h:x", "x"]);
+    assert_eq!(store.load("x").unwrap().name, "g:x");
+    publish_enabled(&store, "x");
+    let loaded = store.load("x").unwrap();
+    assert_eq!((loaded.name.as_str(), loaded.group_note), ("x", None));
 }

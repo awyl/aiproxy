@@ -23,6 +23,7 @@ pub mod rate_limit;
 pub mod server;
 pub mod setup;
 mod skill_install;
+mod skill_names;
 pub mod skills;
 mod skills_api;
 pub mod skills_fetch;

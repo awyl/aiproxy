@@ -156,8 +156,8 @@ impl Handler {
             ),
             tool(
                 "load_skill",
-                "Load current approved instructions and note by name",
-                json!({"name":{"type":"string"},"include_pi_hook":{"type":"boolean","description":"For Pi host integrations: include the dashboard-approved executable bundle."},"include_install":{"type":"boolean","description":"For Pi startup: include the approved local install recipe."}}),
+                "Load current approved instructions and note by name. A short name works while only one group has it.",
+                json!({"name":{"type":"string","description":"group:name as list_skills gives it, or the short name."},"include_pi_hook":{"type":"boolean","description":"For Pi host integrations: include the dashboard-approved executable bundle."},"include_install":{"type":"boolean","description":"For Pi startup: include the approved local install recipe."}}),
                 &["name"],
             ),
             tool(

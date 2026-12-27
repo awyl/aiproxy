@@ -1,13 +1,14 @@
 use crate::skill_install::ApprovedInstall;
 pub use crate::skill_install::InstallRecipe;
+use crate::skill_names::{migrate, split, valid_key};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
-    io::{self, Read},
-    path::PathBuf,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
     sync::Mutex,
 };
 
@@ -17,6 +18,8 @@ pub const MAX_FILES: usize = 256;
 // Base64 in the state file inflates stored bundles ~1.33x, so this caps skills before MAX_SKILLS does.
 pub(crate) const MAX_STATE: usize = 64 * 1024 * 1024;
 const MAX_SKILLS: usize = 1024;
+/// Version 2 added groups to the names.
+const VERSION: u8 = 2;
 pub type Files = BTreeMap<String, SkillFile>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +141,8 @@ pub struct LoadedSkill {
     pub revision: u64,
     pub content: String,
     pub note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_note: Option<String>,
     pub companion_paths: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pi_hook: Option<PiHookBundle>,
@@ -217,6 +222,8 @@ pub enum SkillsError {
     Invalid(&'static str),
     #[error("skill or file not available")]
     Unavailable,
+    #[error("{0}")]
+    Ambiguous(String),
     #[error("skill changed; reload and try again")]
     Conflict,
     #[error("could not persist skill state")]
@@ -237,12 +244,18 @@ impl SkillsStore {
                 if bytes.len() > MAX_STATE {
                     return Err(crate::aliases::invalid("skills state too large"));
                 }
-                let state = serde_json::from_slice(&bytes)?;
+                let mut state = serde_json::from_slice::<AdminSnapshot>(&bytes)?;
                 validate_state(&state).map_err(|e| crate::aliases::invalid(e.to_string()))?;
+                if state.version == 1 {
+                    back_up(&path, &bytes)?;
+                    state.skills = migrate(state.skills);
+                    state.version = VERSION;
+                    validate_state(&state).map_err(|e| crate::aliases::invalid(e.to_string()))?;
+                }
                 state
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => AdminSnapshot {
-                version: 1,
+                version: VERSION,
                 next_id: 1,
                 skills: BTreeMap::new(),
             },
@@ -265,18 +278,18 @@ impl SkillsStore {
             .iter()
             .filter(|(key, s)| match group {
                 None => !s.unlisted,
-                Some(group) => key.split_once(':').is_some_and(|(g, _)| g == group),
+                Some(group) => split(key).0 == Some(group),
             })
-            .filter_map(|(_, s)| {
+            .filter_map(|(key, s)| {
                 let p = s.published.as_ref().filter(|_| s.enabled)?;
                 let Metadata {
-                    name,
+                    name: _,
                     description,
                     license,
                     compatibility,
                 } = p.metadata.clone();
                 Some(CatalogEntry {
-                    name,
+                    name: key.clone(),
                     description,
                     license,
                     compatibility,
@@ -296,9 +309,10 @@ impl SkillsStore {
         include_install: bool,
     ) -> Result<LoadedSkill, SkillsError> {
         let state = self.state.lock().unwrap();
-        let p = current(&state, name, None)?;
+        let (key, p) = current(&state, name, None)?;
         Ok(LoadedSkill {
-            name: name.into(),
+            name: key.into(),
+            group_note: split(key).0.map(group_note),
             revision: p.id,
             content: markdown(&p.files, p.skill_path())?,
             note: p.note.clone(),
@@ -349,6 +363,7 @@ impl SkillsStore {
     ) -> Result<SkillFile, SkillsError> {
         let state = self.state.lock().unwrap();
         current(&state, name, Some(revision))?
+            .1
             .files
             .get(path)
             .cloned()
@@ -356,7 +371,7 @@ impl SkillsStore {
     }
     pub fn bundle(&self, name: &str, revision: u64) -> Result<Bundle, SkillsError> {
         let state = self.state.lock().unwrap();
-        let p = current(&state, name, Some(revision))?;
+        let (_, p) = current(&state, name, Some(revision))?;
         Ok(Bundle {
             revision,
             skill_path: p.pi_hook.as_ref().map(|hook| hook.skill_path.clone()),
@@ -558,7 +573,7 @@ impl SkillsStore {
         name: &str,
         operation: impl FnOnce(&mut AdminSnapshot) -> Result<(), SkillsError>,
     ) -> Result<AdminSnapshot, SkillsError> {
-        if !valid_name(name) {
+        if !valid_key(name) {
             return Err(invalid("invalid skill name"));
         }
         self.transaction(|state| {
@@ -596,21 +611,78 @@ fn check(expected: Option<u64>, actual: Option<u64>) -> Result<(), SkillsError> 
         Err(SkillsError::Conflict)
     }
 }
+/// Finds an enabled skill by its full name, or by a short name that only one group uses.
 fn current<'a>(
     state: &'a AdminSnapshot,
     name: &str,
     revision: Option<u64>,
-) -> Result<&'a Snapshot, SkillsError> {
-    let p = state
+) -> Result<(&'a str, &'a Snapshot), SkillsError> {
+    let enabled = |(key, s): (&'a String, &'a Skill)| {
+        let p = s.published.as_ref().filter(|_| s.enabled)?;
+        Some((key.as_str(), p))
+    };
+    let mut found = state
         .skills
-        .get(name)
-        .filter(|s| s.enabled)
-        .and_then(|s| s.published.as_ref())
-        .ok_or(SkillsError::Unavailable)?;
+        .get_key_value(name)
+        .and_then(enabled)
+        .map_or_else(Vec::new, |exact| vec![exact]);
+    if found.is_empty() && !name.contains(':') {
+        found = state
+            .skills
+            .iter()
+            .filter(|(key, _)| split(key).1 == name)
+            .filter_map(enabled)
+            .collect();
+    }
+    let (key, p) = match found[..] {
+        [] => return Err(SkillsError::Unavailable),
+        [one] => one,
+        _ => {
+            let keys = found.iter().map(|(key, _)| *key).collect::<Vec<_>>();
+            return Err(SkillsError::Ambiguous(format!(
+                "several skills are named {name}: {}; use a full name",
+                keys.join(", ")
+            )));
+        }
+    };
     if revision.is_some_and(|r| r != p.id) {
         return Err(SkillsError::Conflict);
     }
-    Ok(p)
+    Ok((key, p))
+}
+fn group_note(group: &str) -> String {
+    format!(
+        "This skill belongs to the group {group}. A short skill name in its text, such as other-skill, means {group}:other-skill: load it with that name. A path such as ../other-skill/file.md means file.md in {group}:other-skill: load that skill first, then read the file."
+    )
+}
+/// Keeps the bytes of a version 1 file beside it. Never replaces an older, different backup.
+fn back_up(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    for n in 1.. {
+        let mut backup = path.as_os_str().to_owned();
+        backup.push(if n == 1 {
+            ".v1.bak".into()
+        } else {
+            format!(".v1-{n}.bak")
+        });
+        let mut options = File::options();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&backup) {
+            Ok(mut file) => {
+                file.write_all(bytes)?;
+                file.sync_all()?;
+                break;
+            }
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+            Err(_) if std::fs::read(&backup)? == bytes => break,
+            Err(_) => {}
+        }
+    }
+    Ok(())
 }
 fn draft_target<'a>(
     state: &'a mut AdminSnapshot,
@@ -637,6 +709,11 @@ fn stage_text(
     base: Option<u64>,
     draft: Option<u64>,
 ) -> Result<(), SkillsError> {
+    if name.contains(':') && !state.skills.contains_key(name) {
+        return Err(invalid(
+            "only skills imported from GitHub have a group; use a name without a colon",
+        ));
+    }
     let id = state.next_id;
     let skill = draft_target(state, name, base, draft)?;
     let existing = skill.draft.as_ref().or(skill.published.as_ref());
@@ -698,7 +775,7 @@ fn validate_snapshot(
     }
     let skill_path = source.map_or_else(|| "SKILL.md".into(), Source::skill_path);
     let metadata = parse_metadata(&markdown(files, &skill_path)?)?;
-    if metadata.name != name {
+    if metadata.name != split(name).1 {
         return Err(invalid("frontmatter name must match skill name"));
     }
     let pi_hook = if let Some(entry) = source.and_then(|s| s.pi_entry.as_ref()) {
@@ -734,10 +811,16 @@ fn validate_snapshot(
     Ok((metadata, pi_hook))
 }
 fn validate_state(state: &AdminSnapshot) -> Result<(), SkillsError> {
-    if state.version != 1 || state.next_id == 0 || state.skills.len() > MAX_SKILLS {
+    if !(1..=VERSION).contains(&state.version)
+        || state.next_id == 0
+        || state.skills.len() > MAX_SKILLS
+    {
         return Err(invalid("invalid skills registry"));
     }
     for (name, skill) in &state.skills {
+        if !valid_key(name) {
+            return Err(invalid("invalid skill name"));
+        }
         // A group change gives all its skills the same revision, so IDs are unique per skill only.
         let mut ids = BTreeSet::new();
         if (skill.enabled || skill.previous.is_some() || skill.draft.is_none())

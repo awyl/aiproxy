@@ -78,7 +78,7 @@ impl From<SkillsError> for ApiError {
         let status = match error {
             SkillsError::Invalid(_) => StatusCode::BAD_REQUEST,
             SkillsError::Unavailable => StatusCode::NOT_FOUND,
-            SkillsError::Conflict => StatusCode::CONFLICT,
+            SkillsError::Conflict | SkillsError::Ambiguous(_) => StatusCode::CONFLICT,
             SkillsError::Persist(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         Self(status, error.to_string())
